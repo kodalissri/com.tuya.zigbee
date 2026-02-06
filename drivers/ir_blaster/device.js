@@ -1,1504 +1,777 @@
 'use strict';
 
 const { ZigBeeDevice } = require('homey-zigbeedriver');
-const { CLUSTER, Cluster, ZCLDataTypes } = require('zigbee-clusters');
+const { CLUSTER, Cluster } = require('zigbee-clusters');
 
-// IR Blaster cluster IDs
-const ZOSUNG_IR_CONTROL_CLUSTER_ID = 0xE004;    // 57348 - ZosungIRControl
-const ZOSUNG_IR_TRANSMIT_CLUSTER_ID = 0xED00;  // 60672 - ZosungIRTransmit
+// Import and register the Zosung IR clusters - this MUST happen before device init
+const ZosungIRTransmitCluster = require('../../lib/clusters/ZosungIRTransmitCluster');
+const { ZosungIRTransmitBoundCluster } = require('../../lib/clusters/ZosungIRTransmitCluster');
+const ZosungIRControlCluster = require('../../lib/clusters/ZosungIRControlCluster');
 
-// ZosungIRControl commands (cluster 0xE004)
-const CMD_IR_LEARN = 0x00;       // Start/stop learn mode
-const CMD_IR_SEND = 0x02;        // Send IR code
+const ZOSUNG_TRANSMIT_CLUSTER_ID = 0xED00; // 60672
+const ZOSUNG_CONTROL_CLUSTER_ID = 0xE004; // 57348
+const MIN_LEARN_LENGTH = 90;
+const LONG_LEARN_LENGTH = 300;
 
-// ZosungIRTransmit commands (cluster 0xED00)
-const CMD_START_TRANSMIT = 0x00;
-const CMD_START_TRANSMIT_ACK = 0x01;
-const CMD_CODE_DATA_REQUEST = 0x02;
-const CMD_CODE_DATA_RESPONSE = 0x03;
-const CMD_DONE_SENDING = 0x04;
-const CMD_DONE_RECEIVING = 0x05;
-const CMD_ACK = 0x0B;
+class ZS06IRRemote extends ZigBeeDevice {
 
-/**
- * v5.5.356: Enhanced ZosungIRControl cluster (0xE004)
- * Based on Zigbee2MQTT/ZHA + research from SDK documentation
- */
-class ZosungIRControlCluster extends Cluster {
-  static get ID() { return ZOSUNG_IR_CONTROL_CLUSTER_ID; }
-  static get NAME() { return 'zosungIRControl'; }
+    async onNodeInit({ zclNode, node }) {
+        this.log('ZS06 IR Remote (TS1201) initializing...');
 
-  static get COMMANDS() {
-    return {
-      IRLearn: {
-        id: CMD_IR_LEARN,
-        args: {
-          onoff: ZCLDataTypes.bool
+        // Initialize session-based storage for multi-part transfers
+        this.irStore = new Map();
+        this.currentSeq = 0;
+        this._lastLearnSeqHandled = null;
+        this._debugEnabled = !!this.getSetting('debug_logs');
+
+        // Store zclNode reference
+        this._zclNode = zclNode;
+
+        // Store the raw ZigBee node for sendFrame access
+        this._node = node;
+        this.log('ZigBee node available:', !!node);
+        if (node) {
+            this.log('ZigBee node methods:', Object.keys(node).filter(k => typeof node[k] === 'function'));
         }
-      },
-      IRSend: {
-        id: CMD_IR_SEND,
-        args: {
-          code: ZCLDataTypes.string
+
+        // Log available endpoints and clusters
+        this._debugEndpoints();
+
+        // Get the Zosung IR Transmit cluster
+        await this._initializeZosungCluster();
+
+        // Battery Reporting
+        if (this.hasCapability('measure_battery')) {
+            try {
+                this.registerCapability('measure_battery', CLUSTER.POWER_CONFIGURATION);
+            } catch (err) {
+                this.log('Battery capability registration failed:', err.message);
+            }
         }
-      },
-      // v5.5.356: Additional commands from research
-      IRCodeQuery: {
-        id: 0x03,
-        args: {
-          codeId: ZCLDataTypes.uint8
-        }
-      },
-      IRProtocolSet: {
-        id: 0x04,
-        args: {
-          protocol: ZCLDataTypes.enum8,  // 0=NEC, 1=RC5, 2=Sony, etc.
-          frequency: ZCLDataTypes.uint32
-        }
-      }
-    };
-  }
 
-  static get ATTRIBUTES() {
-    return {
-      lastLearnedIRCode: {
-        id: 0x0000,
-        type: ZCLDataTypes.string
-      },
-      // v5.5.356: Enhanced attributes from SDK research
-      learningStatus: {
-        id: 0x0001,
-        type: ZCLDataTypes.enum8  // 0=idle, 1=learning, 2=success, 3=timeout
-      },
-      supportedProtocols: {
-        id: 0x0002,
-        type: ZCLDataTypes.bitmap8  // Bit mask of supported IR protocols
-      },
-      carrierFrequency: {
-        id: 0x0003,
-        type: ZCLDataTypes.uint32   // Current carrier frequency (Hz)
-      },
-      maxCodeLength: {
-        id: 0x0004,
-        type: ZCLDataTypes.uint16   // Maximum IR code length
-      }
-    };
-  }
-}
-
-/**
- * v5.5.356: Enhanced ZosungIRTransmit cluster (0xED00)
- * Advanced protocol implementation from GitHub sources
- */
-class ZosungIRTransmitCluster extends Cluster {
-  static get ID() { return ZOSUNG_IR_TRANSMIT_CLUSTER_ID; }
-  static get NAME() { return 'zosungIRTransmit'; }
-
-  static get COMMANDS() {
-    return {
-      startTransmit: {
-        id: CMD_START_TRANSMIT,
-        args: {
-          sequenceNumber: ZCLDataTypes.uint8,
-          totalLength: ZCLDataTypes.uint16
-        }
-      },
-      startTransmitAck: {
-        id: CMD_START_TRANSMIT_ACK,
-        args: {
-          sequenceNumber: ZCLDataTypes.uint8,
-          status: ZCLDataTypes.uint8
-        }
-      },
-      codeDataRequest: {
-        id: CMD_CODE_DATA_REQUEST,
-        args: {
-          sequenceNumber: ZCLDataTypes.uint8,
-          position: ZCLDataTypes.uint16,
-          maxLength: ZCLDataTypes.uint8
-        }
-      },
-      codeDataResponse: {
-        id: CMD_CODE_DATA_RESPONSE,
-        args: {
-          sequenceNumber: ZCLDataTypes.uint8,
-          position: ZCLDataTypes.uint16,
-          data: ZCLDataTypes.buffer
-        }
-      },
-      doneSending: {
-        id: CMD_DONE_SENDING,
-        args: {
-          sequenceNumber: ZCLDataTypes.uint8
-        }
-      },
-      doneReceiving: {
-        id: CMD_DONE_RECEIVING,
-        args: {
-          sequenceNumber: ZCLDataTypes.uint8,
-          totalLength: ZCLDataTypes.uint16
-        }
-      }
-    };
-  }
-}
-
-// Register the custom clusters
-Cluster.addCluster(ZosungIRControlCluster);
-Cluster.addCluster(ZosungIRTransmitCluster);
-
-// v5.5.356: IR Protocol constants from research
-const IR_PROTOCOLS = {
-  UNKNOWN: 0,
-  NEC: 1,
-  RC5: 2,
-  RC6: 3,
-  SONY: 4,
-  SAMSUNG: 5,
-  JVC: 6,
-  PANASONIC: 7,
-  SHARP: 8,
-  PRONTOHEX: 9
-};
-
-const IR_FREQUENCIES = {
-  DEFAULT: 38000,
-  MIN: 30000,
-  MAX: 45000,
-  COMMON: [36000, 37000, 38000, 40000, 56000]
-};
-
-// v5.5.356: Learning states
-const LEARNING_STATES = {
-  IDLE: 0,
-  LEARNING: 1,
-  SUCCESS: 2,
-  TIMEOUT: 3,
-  ERROR: 4
-};
-
-/**
- * IR Blaster Remote - TS1201 (ZS06, UFO-R11, etc.)
- *
- * Supports learning and sending IR codes via Zigbee.
- * Protocol based on Zigbee2MQTT/zigbee-herdsman implementation.
- *
- * Known manufacturers:
- * - _TZ3290_7v1k4vufotpowp9z (ZS06)
- * - _TZ3290_u9xac5rv
- * - _TZ3290_gnlsafc7
- * - _TZ3290_j37rooaxrcdcqo5n (MOES UFO-R11)
- *
- * Clusters:
- * - 0x0000 (Basic)
- * - 0x0006 (OnOff) - for learn mode toggle
- * - 0xED00 (60672) - IR transmit cluster (TRANSMIT_CLUSTER)
- * - 0xE004 (57348) - IR learn cluster (LEARN_CLUSTER)
- *
- * Protocol flow:
- * Learn: 0xE004 cmd 0x00 {"study":0} -> device LED on -> receive IR -> 0xED00 sequence
- * Send:  0xED00 cmd 0x00 (start) -> 0x02/0x03 (data chunks) -> 0x04/0x05 (done) -> IR emitted
- */
-class IrBlasterDevice extends ZigBeeDevice {
-
-  async onNodeInit({ zclNode }) {
-    this.log('IR Blaster initializing...');
-
-    // v5.5.356: Initialize enhanced IR storage system
-    this._learnedCodes = this.getStoreValue('learned_codes') || {};
-    this._codeCategories = this.getStoreValue('code_categories') || {};
-    this._codeMetadata = this.getStoreValue('code_metadata') || {};
-    this._codeNames = Object.keys(this._learnedCodes);
-    this._learningState = LEARNING_STATES.IDLE;
-    this._protocolAnalysis = {};
-    this._deviceCapabilities = null;
-
-    // Store zclNode reference
-    this._zclNode = zclNode;
-
-    // Get device info
-    const { manufacturerName, modelId } = this.getSettings() || {};
-    this.log(`Manufacturer: ${manufacturerName}, Model: ${modelId}`);
-
-    // v5.5.356: Setup enhanced IR clusters first
-    await this._setupAdvancedIRClusters(zclNode);
-
-    // v5.8.2: ALWAYS register onoff capability listener (Forum #1349 FrankP)
-    // Previously only registered if onOff cluster existed, causing "Missing Capability Listener: onoff" error
-    if (this.hasCapability('onoff')) {
-      this.registerCapabilityListener('onoff', async (value) => {
-        this.log(`Setting learn mode: ${value}`);
-        try {
-          if (value) {
-            await this._enableAdvancedLearnMode();
-          } else {
-            await this._disableLearnMode();
-          }
-        } catch (err) {
-          this.error('Failed to set learn mode:', err);
-          throw err;
-        }
-      });
-      this.log('[IR-INIT] ✅ onoff capability listener registered');
-    }
-
-    // Setup OnOff cluster for learn mode attribute reports (if available)
-    if (zclNode.endpoints[1]?.clusters?.onOff) {
-      this.log('Setting up OnOff cluster for learn mode...');
-
-      zclNode.endpoints[1].clusters.onOff.on('attr.onOff', (value) => {
-        this.log(`Learn mode: ${value ? 'ON' : 'OFF'}`);
-        this._learningState = value ? LEARNING_STATES.LEARNING : LEARNING_STATES.IDLE;
-        this.setCapabilityValue('onoff', value).catch(this.error);
-
-        // v5.5.356: Trigger learning state changed flow
-        this._triggerLearningStateChanged(this._learningState);
-      });
-    }
-
-    // v5.5.356: Setup enhanced capability listeners
-    await this._setupEnhancedCapabilities();
-
-    // Setup flow card actions
-    this.registerFlowCardActions();
-
-    // v5.5.356: Initialize protocol detection
-    await this._initializeProtocolDetection();
-
-    // v5.5.356: Setup advanced cluster listeners
-    await this._setupAdvancedClusterListeners(zclNode);
-
-    this.log('IR Blaster initialized successfully with enhanced features');
-  }
-
-  /**
-   * v5.5.356: Setup advanced IR clusters with enhanced protocol support
-   */
-  async _setupAdvancedIRClusters(zclNode) {
-    const endpoint = zclNode.endpoints[1];
-    if (!endpoint) {
-      this.log('[IR-SETUP] ⚠️ Endpoint 1 not available');
-      return;
-    }
-
-    this.log('[IR-SETUP] Setting up advanced IR clusters...');
-    this.log('[IR-SETUP] Available clusters:', Object.keys(endpoint.clusters || {}));
-
-    try {
-      // Setup ZosungIRControl cluster (0xE004)
-      const irControlCluster = endpoint.clusters.zosungIRControl;
-      if (irControlCluster) {
-        this.log('[IR-SETUP] ✅ ZosungIRControl cluster (0xE004) available');
-
-        // Listen for learning status changes
-        irControlCluster.on('attr.learningStatus', (status) => {
-          this._handleLearningStatusChange(status);
+        // Learning Mode listener
+        this.registerCapabilityListener('button.learn_ir', async () => {
+            this.log('Learn IR button pressed');
+            return this._startLearningMode();
         });
 
-        // Listen for learned code attribute
-        irControlCluster.on('attr.lastLearnedIRCode', (code) => {
-          this._handleLearnedCode(code);
-        });
+        // Register Flow Cards
+        this._registerFlowCards();
 
-        // Read device capabilities
-        try {
-          const capabilities = await irControlCluster.readAttributes([
-            'supportedProtocols', 'carrierFrequency', 'maxCodeLength'
-          ]);
-          this._deviceCapabilities = capabilities;
-          this.log('IR device capabilities:', capabilities);
-        } catch (readErr) {
-          this.log('Could not read IR capabilities:', readErr.message);
+        this.log('ZS06 IR Remote initialization complete');
+    }
+
+    _isDebug() {
+        return !!this._debugEnabled;
+    }
+
+    async onSettings({ newSettings }) {
+        if (Object.prototype.hasOwnProperty.call(newSettings, 'debug_logs')) {
+            this._debugEnabled = !!newSettings.debug_logs;
+            this.log(`[Settings] Debug logs ${this._debugEnabled ? 'enabled' : 'disabled'}`);
         }
-      } else {
-        this.log('[IR-SETUP] ⚠️ ZosungIRControl cluster NOT available - will use OnOff fallback');
-      }
-
-      // Setup ZosungIRTransmit cluster (0xED00)
-      const irTransmitCluster = endpoint.clusters.zosungIRTransmit;
-      if (irTransmitCluster) {
-        this.log('[IR-SETUP] ✅ ZosungIRTransmit cluster (0xED00) available');
-        this._irTransmitCluster = irTransmitCluster;
-
-        // Setup transmit protocol listeners
-        this._setupTransmitProtocol(irTransmitCluster);
-      } else {
-        this.log('[IR-SETUP] ⚠️ ZosungIRTransmit cluster NOT available');
-      }
-
-    } catch (err) {
-      this.log('[IR-SETUP] ❌ Advanced IR cluster setup error:', err.message);
-    }
-  }
-
-  /**
-   * v5.5.356: Setup enhanced capabilities from SDK research
-   */
-  async _setupEnhancedCapabilities() {
-    // Setup learn IR button with advanced options
-    if (this.hasCapability('button.learn_ir')) {
-      this.registerCapabilityListener('button.learn_ir', async () => {
-        await this._enableAdvancedLearnMode();
-      });
     }
 
-    // Setup protocol selection capability if available
-    if (this.hasCapability('ir_protocol')) {
-      this.registerCapabilityListener('ir_protocol', async (protocol) => {
-        await this._setIRProtocol(protocol);
-      });
-    }
+    _debugEndpoints() {
+        const endpoints = this._zclNode.endpoints;
+        this.log('Available endpoints:', Object.keys(endpoints));
 
-    // Setup frequency capability
-    if (this.hasCapability('ir_frequency')) {
-      this.registerCapabilityListener('ir_frequency', async (frequency) => {
-        await this._setCarrierFrequency(frequency);
-      });
-    }
-  }
-
-  /**
-   * v5.5.356: Initialize protocol detection from research
-   */
-  async _initializeProtocolDetection() {
-    this._protocolAnalysis = {
-      detectedProtocols: [],
-      frequencyAnalysis: {},
-      patternRecognition: {},
-      confidenceScores: {}
-    };
-
-    this.log('Protocol detection initialized');
-  }
-
-  /**
-   * v5.5.356: Setup advanced cluster listeners based on Zigbee2MQTT implementation
-   */
-  async _setupAdvancedClusterListeners(zclNode) {
-    const endpoint = zclNode.endpoints[1];
-    if (!endpoint) return;
-
-    // Listen for Tuya datapoints (alternative protocol)
-    if (endpoint.clusters.tuya) {
-      endpoint.clusters.tuya.on('datapoint', (data) => {
-        this._handleTuyaIRDatapoint(data);
-      });
-    }
-
-    // Listen for generic cluster frames that might contain IR data
-    endpoint.on('frame', (clusterId, frame, meta) => {
-      if (clusterId === ZOSUNG_IR_CONTROL_CLUSTER_ID ||
-        clusterId === ZOSUNG_IR_TRANSMIT_CLUSTER_ID) {
-        this._handleIRClusterFrame(clusterId, frame, meta);
-      }
-    });
-  }
-
-  /**
-   * v5.5.356: Enable advanced IR learning mode with protocol detection
-   */
-  async _enableAdvancedLearnMode(duration = 30, options = {}) {
-    const { protocol = 'auto', frequency = IR_FREQUENCIES.DEFAULT, codeName } = options;
-
-    this.log(`Enabling advanced IR learn mode: protocol=${protocol}, frequency=${frequency}, duration=${duration}s`);
-
-    const zclNode = this._zclNode;
-    if (!zclNode?.endpoints?.[1]) {
-      throw new Error('Device not ready');
-    }
-
-    try {
-      this._learningState = LEARNING_STATES.LEARNING;
-      this._pendingLearnOptions = options;
-
-      // v5.5.357: FORUM FIX - Persist button state ON
-      if (this.hasCapability('button.learn_ir')) {
-        await this.setCapabilityValue('button.learn_ir', true).catch(() => { });
-      }
-
-      // v5.5.356: Enhanced protocol setup
-      const irControlCluster = zclNode.endpoints[1].clusters.zosungIRControl;
-      if (irControlCluster) {
-        try {
-          // Set protocol if specified
-          if (protocol !== 'auto' && IR_PROTOCOLS[protocol.toUpperCase()]) {
-            await this._setIRProtocol(protocol);
-          }
-
-          // Set frequency if specified
-          if (frequency && frequency !== IR_FREQUENCIES.DEFAULT) {
-            await this._setCarrierFrequency(frequency);
-          }
-
-          // Start learning
-          await irControlCluster.IRLearn({ onoff: true });
-          this.log('Advanced IR learning started via ZosungIRControl');
-        } catch (clusterErr) {
-          this.log('ZosungIRControl failed, using fallback:', clusterErr.message);
-          await zclNode.endpoints[1].clusters.onOff?.setOn();
+        for (const [epId, ep] of Object.entries(endpoints)) {
+            this.log(`Endpoint ${epId} clusters:`, Object.keys(ep.clusters || {}));
         }
-      } else {
-        // v5.8.1: Try Tuya DP for learn mode if no Zosung cluster
-        const tuyaCluster = zclNode.endpoints[1].clusters.tuya;
-        if (tuyaCluster) {
-          try {
-            // DP1 = learn mode on some Tuya IR blasters
-            await tuyaCluster.datapoint({ dp: 1, datatype: 1, data: Buffer.from([1]) });
-            this.log('IR learn started via Tuya DP1');
-          } catch (tuyaErr) {
-            this.log('Tuya DP1 failed, trying OnOff:', tuyaErr.message);
-            await zclNode.endpoints[1].clusters.onOff?.setOn();
-            this.log('IR learn started via OnOff fallback');
-          }
+    }
+
+    async _initializeZosungCluster() {
+        const endpoint = this._zclNode.endpoints[1];
+
+        if (!endpoint) {
+            this.error('Endpoint 1 not found!');
+            return;
+        }
+
+        // Get Transmit cluster by name (as registered)
+        let transmitCluster = endpoint.clusters[ZosungIRTransmitCluster.NAME] ||
+                              endpoint.clusters['60672'] ||
+                              endpoint.clusters[String(ZOSUNG_TRANSMIT_CLUSTER_ID)] ||
+                              endpoint.clusters[ZOSUNG_TRANSMIT_CLUSTER_ID];
+
+        if (transmitCluster) {
+            this.log('Found Zosung Transmit cluster');
+            this.zosungCluster = transmitCluster;
+            this._setupClusterEventListeners();
         } else {
-          await zclNode.endpoints[1].clusters.onOff?.setOn();
-          this.log('IR learn started via OnOff fallback');
+            this.log('Zosung Transmit cluster not found. Available:', Object.keys(endpoint.clusters));
         }
-      }
 
-      // Initialize advanced receive listener
-      this._initializeEnhancedReceive();
-
-      // Set timeout
-      if (this._learnTimeout) {
-        this.homey.clearTimeout(this._learnTimeout);
-      }
-
-      // v5.5.357: FORUM FIX - Extend timeout to 60s (was 30s)
-      const extendedDuration = Math.max(duration, 60);
-      this._learnTimeout = this.homey.setTimeout(async () => {
-        try {
-          await this._disableLearnMode();
-          this._learningState = LEARNING_STATES.TIMEOUT;
-          this._triggerLearningStateChanged(LEARNING_STATES.TIMEOUT);
-          this.log(`Advanced learn mode timeout after ${extendedDuration}s`);
-        } catch (e) {
-          this.log('Learn timeout error:', e.message);
-        }
-      }, extendedDuration * 1000);
-
-      // Trigger flow card
-      this.driver.learningStartedTrigger?.trigger(this, {
-        protocol: protocol,
-        frequency: frequency,
-        duration: duration
-      }, {}).catch(() => { });
-
-    } catch (err) {
-      this._learningState = LEARNING_STATES.ERROR;
-      this.error('Failed to enable advanced learn mode:', err);
-      throw err;
-    }
-  }
-
-  /**
-   * v5.5.311: Enable IR learning mode using ZosungIRControl cluster (legacy)
-   */
-  async _enableLearnMode(duration = 30) {
-    this.log(`Enabling IR learn mode for ${duration} seconds...`);
-
-    const zclNode = this._zclNode;
-    if (!zclNode?.endpoints?.[1]) {
-      throw new Error('Device not ready');
-    }
-
-    try {
-      this.log('Sending IR learn command to cluster 0xE004...');
-
-      // v5.5.311: Use proper ZosungIRControl cluster command
-      const irControlCluster = zclNode.endpoints[1].clusters.zosungIRControl;
-      if (irControlCluster) {
-        try {
-          await irControlCluster.IRLearn({ onoff: true });
-          this.log('IR learn command sent via ZosungIRControl cluster');
-        } catch (clusterErr) {
-          this.log('ZosungIRControl.IRLearn failed:', clusterErr.message);
-          // Fallback to OnOff
-          await zclNode.endpoints[1].clusters.onOff?.setOn();
-        }
-      } else {
-        // Fallback: use OnOff cluster
-        this.log('ZosungIRControl cluster not available, using OnOff fallback');
-        await zclNode.endpoints[1].clusters.onOff?.setOn();
-      }
-
-      this.setCapabilityValue('onoff', true).catch(() => { });
-      this.log('Learn mode enabled - point remote at device and press button');
-
-      // Initialize receive buffer for learned code
-      this._receiveBuffers = {};
-      this._pendingReceiveSeqs = [];
-
-      // Clear any existing timeout
-      if (this._learnTimeout) {
-        this.homey.clearTimeout(this._learnTimeout);
-      }
-
-      // Auto-disable after specified duration
-      this._learnTimeout = this.homey.setTimeout(async () => {
-        try {
-          await this._disableLearnMode();
-          this.log(`Learn mode auto-disabled after ${duration}s timeout`);
-        } catch (e) {
-          this.log('Learn mode timeout error:', e.message);
-        }
-      }, duration * 1000);
-
-      // Trigger flow card
-      this.driver.learningStartedTrigger?.trigger(this, {}, {}).catch(() => { });
-
-    } catch (err) {
-      this.error('Failed to enable learn mode:', err);
-      throw err;
-    }
-  }
-
-  /**
-   * v5.5.311: Disable IR learning mode
-   */
-  async _disableLearnMode() {
-    this.log('Disabling IR learn mode...');
-
-    const zclNode = this._zclNode;
-    if (!zclNode?.endpoints?.[1]) {
-      return;
-    }
-
-    try {
-      // Clear timeout
-      if (this._learnTimeout) {
-        this.homey.clearTimeout(this._learnTimeout);
-        this._learnTimeout = null;
-      }
-
-      // v5.5.357: FORUM FIX - Reset button state OFF
-      if (this.hasCapability('button.learn_ir')) {
-        await this.setCapabilityValue('button.learn_ir', false).catch(() => { });
-      }
-
-      // v5.5.311: Use proper ZosungIRControl cluster command
-      const irControlCluster = zclNode.endpoints[1].clusters.zosungIRControl;
-      if (irControlCluster) {
-        try {
-          await irControlCluster.IRLearn({ onoff: false });
-          this.log('IR stop learn command sent via ZosungIRControl cluster');
-        } catch (clusterErr) {
-          this.log('ZosungIRControl.IRLearn(false) failed:', clusterErr.message);
-          await zclNode.endpoints[1].clusters.onOff?.setOff();
-        }
-      } else {
-        // Fallback: use OnOff cluster
-        await zclNode.endpoints[1].clusters.onOff?.setOff();
-      }
-
-      this.setCapabilityValue('onoff', false).catch(() => { });
-      this.log('Learn mode disabled');
-
-      // Check if we received a code
-      if (this._lastLearnedCode) {
-        this.log(`Last learned code: ${this._lastLearnedCode.substring(0, 50)}...`);
-        // Update capability if available
-        if (this.hasCapability('ir_blaster_code_received')) {
-          this.setCapabilityValue('ir_blaster_code_received', this._lastLearnedCode).catch(() => { });
-        }
-        // Trigger flow
-        this.driver.codeLearnedTrigger?.trigger(this, { ir_code: this._lastLearnedCode }, {}).catch(() => { });
-      }
-
-    } catch (err) {
-      this.error('Failed to disable learn mode:', err);
-      throw err;
-    }
-  }
-
-  /**
-   * v5.5.602: Enhanced IR code sending with multiple protocol support
-   * Based on Zigbee2MQTT zosungIRTransmit + SmartIR MQTT format
-   * @param {string} irCode - Base64 encoded IR code
-   * @param {object} options - Send options (format, frequency)
-   */
-  async sendIRCode(irCode, options = {}) {
-    this.log(`Sending IR code: ${irCode.substring(0, 30)}...`);
-
-    const zclNode = this._zclNode;
-    if (!zclNode?.endpoints?.[1]) {
-      throw new Error('Device not ready');
-    }
-
-    try {
-      // v5.5.602: Support multiple message formats for compatibility
-      // Format 1: Simple Z2M/SmartIR format (most compatible)
-      const simpleMessage = JSON.stringify({
-        'ir_blaster_code_to_send': irCode
-      });
-      
-      // Format 2: Extended format with frequency/timing (for complex codes)
-      const extendedMessage = JSON.stringify({
-        'key_num': 1,
-        'delay': 300,
-        'key1': {
-          'num': 1,
-          'freq': options.frequency || 38000,
-          'type': 1,
-          'key_code': irCode
-        }
-      });
-      
-      // Use simple format by default, extended for large codes
-      const irMessage = irCode.length > 500 ? extendedMessage : simpleMessage;
-
-      // Try chunked transmission first (most reliable for large codes)
-      const irTransmitCluster = zclNode.endpoints[1].clusters.zosungIRTransmit;
-      if (irTransmitCluster && irCode.length > 100) {
-        try {
-          await this._sendChunkedIRCode(irMessage, irTransmitCluster);
-          this.log('IR code sent via chunked ZosungIRTransmit protocol');
-          return;
-        } catch (chunkErr) {
-          this.log('Chunked send failed, trying direct:', chunkErr.message);
-        }
-      }
-
-      // v5.5.311: Use ZosungIRControl.IRSend command directly
-      const irControlCluster = zclNode.endpoints[1].clusters.zosungIRControl;
-      if (irControlCluster) {
-        try {
-          await irControlCluster.IRSend({ code: irCode });
-          this.log('IR code sent via ZosungIRControl.IRSend');
-          return;
-        } catch (clusterErr) {
-          this.log('ZosungIRControl.IRSend failed, trying Tuya fallback:', clusterErr.message);
-        }
-      }
-
-      // Fallback: Try Tuya EF00 cluster if available
-      const tuyaCluster = zclNode.endpoints[1].clusters.tuya;
-      if (tuyaCluster) {
-        this.log('Attempting IR send via Tuya cluster...');
-        // Tuya DP approach - some IR blasters use DP201 for IR codes
-        await tuyaCluster.datapoint({
-          dp: 201,
-          datatype: 3, // string
-          data: Buffer.from(irCode, 'base64')
-        });
-        this.log('IR code sent via Tuya datapoint');
-      } else {
-        throw new Error('No IR control cluster available');
-      }
-
-    } catch (err) {
-      this.error('Failed to send IR code:', err);
-      throw err;
-    }
-  }
-
-  /**
-   * v5.5.361: Send IR code using chunked transmission protocol
-   * Based on Zigbee2MQTT zosung_ir_code_to_send implementation
-   */
-  async _sendChunkedIRCode(irMessage, transmitCluster) {
-    // Generate sequence number
-    this._irSeq = ((this._irSeq || 0) + 1) % 0x10000;
-    const seq = this._irSeq;
-
-    // Store message for chunked transmission
-    this._pendingIRMessage = irMessage;
-    this._pendingIRSeq = seq;
-
-    this.log(`Starting chunked IR transmission: seq=${seq}, length=${irMessage.length}`);
-
-    // Send start command (Code00)
-    await transmitCluster.startTransmit({
-      sequenceNumber: seq,
-      totalLength: irMessage.length
-    });
-
-    // Wait for acknowledgment and data requests
-    // The device will request chunks via codeDataRequest events
-    return new Promise((resolve, reject) => {
-      const timeout = this.homey.setTimeout(() => {
-        delete this._pendingIRMessage;
-        delete this._pendingIRSeq;
-        reject(new Error('IR transmission timeout'));
-      }, 10000);
-
-      this._irTransmitResolve = () => {
-        this.homey.clearTimeout(timeout);
-        delete this._pendingIRMessage;
-        delete this._pendingIRSeq;
-        resolve();
-      };
-
-      this._irTransmitReject = (err) => {
-        this.homey.clearTimeout(timeout);
-        delete this._pendingIRMessage;
-        delete this._pendingIRSeq;
-        reject(err);
-      };
-    });
-  }
-
-  /**
-   * v5.5.311: Read last learned IR code from device
-   */
-  async readLastLearnedCode() {
-    const zclNode = this._zclNode;
-    if (!zclNode?.endpoints?.[1]) {
-      return null;
-    }
-
-    try {
-      const irControlCluster = zclNode.endpoints[1].clusters.zosungIRControl;
-      if (irControlCluster) {
-        const result = await irControlCluster.readAttributes(['lastLearnedIRCode']);
-        if (result?.lastLearnedIRCode) {
-          this._lastLearnedCode = result.lastLearnedIRCode;
-          this.log(`Read learned IR code: ${this._lastLearnedCode.substring(0, 50)}...`);
-          return this._lastLearnedCode;
-        }
-      }
-    } catch (err) {
-      this.log('Failed to read learned IR code:', err.message);
-    }
-    return null;
-  }
-
-  /**
-   * v5.5.356: Register enhanced flow card actions inspired by SDK patterns
-   */
-  registerFlowCardActions() {
-    this.log('Registering enhanced IR flow card actions...');
-
-    // Enhanced learn IR code action
-    const learnAction = this.homey.flow.getActionCard('ir_blaster_learn_code');
-    if (learnAction) {
-      learnAction.registerRunListener(async (args) => {
-        const { code_name, duration, protocol, frequency, category } = args;
-        this.log(`Flow: Learning IR code "${code_name}" - protocol: ${protocol}, duration: ${duration}s`);
-
-        try {
-          await this._enableAdvancedLearnMode(duration || 30, {
-            protocol: protocol || 'auto',
-            frequency: frequency || IR_FREQUENCIES.DEFAULT,
-            codeName: code_name,
-            category: category || 'uncategorized'
-          });
-
-          return true;
-        } catch (err) {
-          this.error('Enhanced flow learn action failed:', err);
-          return false;
-        }
-      });
-    }
-
-    // Enhanced send IR code action
-    const sendAction = this.homey.flow.getActionCard('ir_blaster_send_code');
-    if (sendAction) {
-      sendAction.registerRunListener(async (args) => {
-        const { ir_code, protocol, frequency, repeat } = args;
-        this.log(`Flow: Sending IR code "${ir_code}" with enhanced options`);
-
-        try {
-          // Check if it's a named code or direct base64
-          let codeToSend = ir_code;
-          if (this._learnedCodes[ir_code]) {
-            codeToSend = this._learnedCodes[ir_code];
-            this.log(`Using stored code for "${ir_code}"`);
-          }
-
-          await this.sendEnhancedIRCode(codeToSend, {
-            protocol: protocol,
-            frequency: frequency,
-            repeat: repeat || 1
-          });
-          return true;
-        } catch (err) {
-          this.error('Enhanced flow send action failed:', err);
-          return false;
-        }
-      });
-    }
-
-    // v5.5.361: Re-enabled flow cards - properly implemented in driver.js
-    this.log('IR Blaster flow cards ready (ir_send_by_category in driver.js)')
-  }
-
-  /**
-   * Store learned IR code with name (enhanced version)
-   */
-  async storeLearnedCode(name, code) {
-    // Use enhanced storage if we have pending options
-    if (this._pendingLearnOptions) {
-      await this.storeEnhancedLearnedCode(name, code, this._pendingLearnOptions);
-      this._pendingLearnOptions = null;
-    } else {
-      // Legacy storage for backward compatibility
-      this._learnedCodes[name] = code;
-      this._codeNames = Object.keys(this._learnedCodes);
-
-      try {
-        await this.setStoreValue('learned_codes', this._learnedCodes);
-        this.log(`Stored IR code "${name}": ${code.substring(0, 30)}...`);
-      } catch (err) {
-        this.error('Failed to store learned code:', err);
-      }
-    }
-  }
-
-  /**
-   * Get stored IR codes
-   */
-  getStoredCodes() {
-    return { ...this._learnedCodes };
-  }
-
-  /**
-   * Delete stored IR code
-   */
-  async deleteStoredCode(name) {
-    delete this._learnedCodes[name];
-    this._codeNames = Object.keys(this._learnedCodes);
-
-    try {
-      await this.setStoreValue('learned_codes', this._learnedCodes);
-      this.log(`Deleted IR code "${name}"`);
-    } catch (err) {
-      this.error('Failed to delete stored code:', err);
-    }
-  }
-
-  /**
-   * Get last learned IR code
-   */
-  getLastLearnedCode() {
-    return this._lastLearnedCode || null;
-  }
-
-  /**
-   * Set last learned IR code (called from cluster listener)
-   */
-  setLastLearnedCode(code) {
-    this._lastLearnedCode = code;
-    this.log(`Stored learned IR code: ${code.substring(0, 50)}...`);
-
-    // If we have a pending learn operation, store it with name
-    if (this._pendingLearnName) {
-      this.storeLearnedCode(this._pendingLearnName, code).catch(this.error);
-      this._pendingLearnName = null;
-    }
-  }
-
-  /**
-   * v5.5.356: Advanced methods from SDK research and GitHub sources
-   */
-
-  // Handle learning status changes
-  _handleLearningStatusChange(status) {
-    this.log(`Learning status changed: ${status}`);
-    this._learningState = status;
-    this._triggerLearningStateChanged(status);
-
-    if (status === LEARNING_STATES.SUCCESS) {
-      this.readLastLearnedCode().catch(this.error);
-    }
-  }
-
-  // Handle learned code from cluster
-  _handleLearnedCode(code) {
-    if (code && code.length > 0) {
-      this.log(`Received learned IR code: ${code.substring(0, 50)}...`);
-      this.setLastLearnedCode(code);
-
-      // Analyze protocol
-      this._analyzeIRProtocol(code);
-
-      // Trigger success state
-      this._learningState = LEARNING_STATES.SUCCESS;
-      this._triggerLearningStateChanged(LEARNING_STATES.SUCCESS);
-    }
-  }
-
-  // v5.5.361: Setup transmit protocol for enhanced cluster with chunked support
-  _setupTransmitProtocol(cluster) {
-    cluster.on('startTransmitAck', (data) => {
-      this.log('Transmit ACK received:', data);
-    });
-
-    cluster.on('codeDataRequest', (data) => {
-      this._handleCodeDataRequest(data);
-    });
-
-    cluster.on('doneSending', (data) => {
-      this.log('IR transmission completed:', data);
-      this._handleTransmitComplete(data);
-    });
-
-    // v5.5.362: FORUM FIX - Handle IR code reception during learning
-    // When device receives IR signal, it sends doneReceiving with total length
-    // We must then request chunks to get the full code
-    cluster.on('doneReceiving', async (data) => {
-      this.log('📥 IR code receive completed:', data);
-      const { sequenceNumber, totalLength } = data;
-
-      if (totalLength > 0) {
-        // Start requesting chunks to get the learned IR code
-        await this._requestLearnedCodeChunks(cluster, sequenceNumber, totalLength);
-      } else {
-        // Fallback: try reading attribute
-        this.readLastLearnedCode().catch(this.error);
-      }
-    });
-
-    // v5.5.362: Handle incoming code data (device sending learned code chunks)
-    cluster.on('codeDataResponse', async (data) => {
-      this.log('📥 IR code chunk received:', data);
-      await this._handleReceivedCodeChunk(data);
-    });
-
-    // v5.5.362: Handle startTransmit from device (learning mode)
-    cluster.on('startTransmit', async (data) => {
-      this.log('📥 IR code transmission starting from device:', data);
-      const { sequenceNumber, totalLength } = data;
-
-      // Initialize receive buffer for this sequence
-      this._receiveBuffers[sequenceNumber] = {
-        totalLength,
-        receivedLength: 0,
-        chunks: [],
-        startTime: Date.now()
-      };
-
-      // Send ACK to device
-      try {
-        await cluster.startTransmitAck({
-          sequenceNumber,
-          status: 0 // OK
-        });
-        this.log('✅ Sent startTransmitAck');
-      } catch (err) {
-        this.log('⚠️ Failed to send startTransmitAck:', err.message);
-      }
-    });
-  }
-
-  /**
-   * v5.5.362: FORUM FIX - Request learned code chunks from device
-   * Based on Zigbee2MQTT zosung protocol implementation
-   */
-  async _requestLearnedCodeChunks(cluster, sequenceNumber, totalLength) {
-    this.log(`📥 Requesting ${totalLength} bytes of IR code data, seq=${sequenceNumber}`);
-
-    // Initialize receive buffer
-    this._receiveBuffers[sequenceNumber] = {
-      totalLength,
-      receivedLength: 0,
-      chunks: [],
-      startTime: Date.now()
-    };
-
-    const CHUNK_SIZE = 0x32; // 50 bytes per chunk (standard Zosung protocol)
-    let position = 0;
-
-    try {
-      while (position < totalLength) {
-        const remainingLength = totalLength - position;
-        const requestLength = Math.min(CHUNK_SIZE, remainingLength);
-
-        this.log(`📤 Requesting chunk: pos=${position}, len=${requestLength}`);
-
-        await cluster.codeDataRequest({
-          sequenceNumber,
-          position,
-          maxLength: requestLength
-        });
-
-        // Wait for response (handled by codeDataResponse listener)
-        await new Promise(resolve => this.homey.setTimeout(resolve, 100));
-
-        // Check if we received the chunk
-        const buffer = this._receiveBuffers[sequenceNumber];
-        if (buffer && buffer.receivedLength > position) {
-          position = buffer.receivedLength;
+        // Get Control cluster for learning mode (0xE004 = 57348)
+        let controlCluster = endpoint.clusters[ZosungIRControlCluster.NAME] ||
+                             endpoint.clusters['57348'] ||
+                             endpoint.clusters[String(ZOSUNG_CONTROL_CLUSTER_ID)] ||
+                             endpoint.clusters[ZOSUNG_CONTROL_CLUSTER_ID];
+
+        if (controlCluster) {
+            this.log('Found Zosung Control cluster');
+            this.zosungControlCluster = controlCluster;
         } else {
-          // Timeout waiting for chunk, move to next position anyway
-          position += requestLength;
+            this.log('Zosung Control cluster not found. Available:', Object.keys(endpoint.clusters));
         }
 
-        // Safety timeout
-        if (Date.now() - buffer.startTime > 10000) {
-          this.log('⚠️ Timeout requesting IR code chunks');
-          break;
+        // Bind the BoundCluster to receive commands FROM the device (learning mode)
+        this._bindTransmitCluster();
+    }
+
+    _bindTransmitCluster() {
+        try {
+            const endpoint = this._zclNode.endpoints[1];
+            if (!endpoint) return;
+
+            this.log('Binding ZosungIRTransmitBoundCluster to receive device commands');
+
+            // Create bound cluster to receive commands from device
+            const boundCluster = new ZosungIRTransmitBoundCluster({
+                onZosungSendIRCode00: this._onCode00.bind(this),
+                onZosungSendIRCode01: (payload) => this.log('[BoundCode01] Ack received:', payload),
+                onZosungSendIRCode02: this._onCode02.bind(this),
+                onZosungSendIRCode03: this._onCode03Bound.bind(this),
+                onZosungSendIRCode04: this._onCode04.bind(this),
+                onZosungSendIRCode05: this._onCode05Bound.bind(this),
+                endpoint: endpoint,
+            });
+
+            // Bind to endpoint to receive incoming commands
+            endpoint.bind(ZosungIRTransmitCluster.NAME, boundCluster);
+            this.log('BoundCluster successfully bound');
+        } catch (err) {
+            this.error('Failed to bind transmit cluster:', err.message);
         }
-      }
-
-      // Assemble final code
-      await this._assembleReceivedCode(sequenceNumber);
-
-    } catch (err) {
-      this.error('Failed to request IR code chunks:', err);
-    }
-  }
-
-  /**
-   * v5.5.362: Handle received code chunk during learning
-   */
-  async _handleReceivedCodeChunk(data) {
-    const { sequenceNumber, position, data: chunkData } = data;
-
-    const buffer = this._receiveBuffers[sequenceNumber];
-    if (!buffer) {
-      this.log(`⚠️ Unexpected chunk for seq=${sequenceNumber}, no buffer`);
-      return;
     }
 
-    // Store chunk
-    buffer.chunks.push({ position, data: chunkData });
-    buffer.receivedLength = Math.max(buffer.receivedLength, position + chunkData.length);
+    _setupClusterEventListeners() {
+        if (!this.zosungCluster) return;
 
-    this.log(`📥 Chunk stored: pos=${position}, len=${chunkData.length}, total=${buffer.receivedLength}/${buffer.totalLength}`);
+        this.log('Setting up Zosung cluster event listeners');
 
-    // Check if complete
-    if (buffer.receivedLength >= buffer.totalLength) {
-      await this._assembleReceivedCode(sequenceNumber);
-    }
-  }
+        // Listen for events emitted by the cluster's on<CommandName> handlers
+        this.zosungCluster.on('commandZosungSendIRCode00', this._onCode00.bind(this));
+        this.zosungCluster.on('commandZosungSendIRCode02', this._onCode02.bind(this));
+        this.zosungCluster.on('commandZosungSendIRCode03', this._onCode03.bind(this));
+        this.zosungCluster.on('commandZosungSendIRCode04', this._onCode04.bind(this));
+        this.zosungCluster.on('commandZosungSendIRCode05', this._onCode05.bind(this));
 
-  /**
-   * v5.5.362: Assemble received chunks into complete IR code
-   */
-  async _assembleReceivedCode(sequenceNumber) {
-    const buffer = this._receiveBuffers[sequenceNumber];
-    if (!buffer || buffer.chunks.length === 0) {
-      this.log('⚠️ No chunks to assemble');
-      return;
+        this.log('Event listeners registered');
     }
 
-    try {
-      // Sort chunks by position
-      buffer.chunks.sort((a, b) => a.position - b.position);
+    _getCluster() {
+        if (this.zosungCluster) return this.zosungCluster;
 
-      // Concatenate all chunk data
-      const totalBuffer = Buffer.alloc(buffer.totalLength);
-      for (const chunk of buffer.chunks) {
-        chunk.data.copy(totalBuffer, chunk.position);
-      }
+        // Try to get it again
+        const endpoint = this._zclNode.endpoints[1];
+        if (!endpoint) return null;
 
-      // Convert to base64 string (standard IR code format)
-      const irCode = totalBuffer.toString('base64');
-
-      this.log(`✅ Assembled IR code: ${irCode.length} chars (${buffer.totalLength} bytes)`);
-      this.log(`📝 IR Code preview: ${irCode.substring(0, 100)}...`);
-
-      // Store and display the learned code
-      this._handleLearnedCode(irCode);
-
-      // Update capability immediately
-      if (this.hasCapability('ir_blaster_code_received')) {
-        await this.setCapabilityValue('ir_blaster_code_received', irCode).catch(() => { });
-        this.log('✅ Updated ir_code_received capability');
-      }
-
-      // Cleanup
-      delete this._receiveBuffers[sequenceNumber];
-
-    } catch (err) {
-      this.error('Failed to assemble IR code:', err);
-    }
-  }
-
-  // Handle Tuya IR datapoint
-  // v5.8.1: Enhanced Tuya DP handling for IR blasters without Zosung clusters
-  _handleTuyaIRDatapoint(data) {
-    this.log('[TUYA-IR] Datapoint received:', JSON.stringify({ dp: data.dp, type: data.datatype, len: data.data?.length }));
-
-    // DP 201: IR code received (learning result)
-    if (data.dp === 201 && data.datatype === 3) {
-      const code = data.data.toString('base64');
-      this.log('[TUYA-IR] ✅ Learned code via DP201:', code.substring(0, 50) + '...');
-      this._handleLearnedCode(code);
-    }
-    // DP 202: Learning status (some devices)
-    else if (data.dp === 202) {
-      const status = data.data.readUInt8?.(0) ?? data.data[0];
-      this.log(`[TUYA-IR] Learning status: ${status} (0=idle, 1=learning, 2=success, 3=timeout)`);
-      if (status === 2 && this._learningState === 1) {
-        this.log('[TUYA-IR] ✅ Learning successful, waiting for code...');
-      }
-    }
-    // DP 1: Some IR blasters use DP1 for learn mode toggle
-    else if (data.dp === 1) {
-      const learnOn = data.data.readUInt8?.(0) ?? data.data[0];
-      this.log(`[TUYA-IR] Learn mode: ${learnOn ? 'ON' : 'OFF'}`);
-      this._learningState = learnOn ? 1 : 0;
-    }
-    // DP 2: IR code to send (echo back)
-    else if (data.dp === 2 && data.datatype === 3) {
-      this.log('[TUYA-IR] IR send echo received');
-    }
-  }
-
-  // Handle IR cluster frames
-  _handleIRClusterFrame(clusterId, frame, meta) {
-    this.log(`IR cluster frame: ${clusterId.toString(16)}, cmd: ${frame.command}`);
-
-    if (clusterId === ZOSUNG_IR_CONTROL_CLUSTER_ID) {
-      // Handle control cluster responses
-      if (frame.command === CMD_IR_LEARN && frame.data) {
-        this._handleLearnedCode(frame.data.toString('base64'));
-      }
-    } else if (clusterId === ZOSUNG_IR_TRANSMIT_CLUSTER_ID) {
-      // Handle transmit cluster protocol
-      this._handleTransmitFrame(frame);
-    }
-  }
-
-  // Trigger learning state changed flow
-  _triggerLearningStateChanged(state) {
-    const stateNames = Object.keys(LEARNING_STATES);
-    const stateName = stateNames.find(key => LEARNING_STATES[key] === state) || 'unknown';
-
-    this.driver.learningStateChangedTrigger?.trigger(this, {
-      state: stateName.toLowerCase(),
-      state_code: state
-    }, {}).catch(() => { });
-  }
-
-  // Initialize enhanced receive handling
-  _initializeEnhancedReceive() {
-    this._receiveBuffers = {};
-    this._pendingReceiveSeqs = [];
-    this._lastReceiveTime = Date.now();
-  }
-
-  // Set IR protocol
-  async _setIRProtocol(protocol) {
-    const zclNode = this._zclNode;
-    if (!zclNode?.endpoints?.[1]) return;
-
-    const irControlCluster = zclNode.endpoints[1].clusters.zosungIRControl;
-    if (irControlCluster && IR_PROTOCOLS[protocol.toUpperCase()]) {
-      try {
-        await irControlCluster.IRProtocolSet({
-          protocol: IR_PROTOCOLS[protocol.toUpperCase()],
-          frequency: IR_FREQUENCIES.DEFAULT
-        });
-        this.log(`IR protocol set to: ${protocol}`);
-      } catch (err) {
-        this.error('Failed to set IR protocol:', err);
-      }
-    }
-  }
-
-  // Set carrier frequency
-  async _setCarrierFrequency(frequency) {
-    if (frequency < IR_FREQUENCIES.MIN || frequency > IR_FREQUENCIES.MAX) {
-      throw new Error(`Invalid frequency: ${frequency}. Must be between ${IR_FREQUENCIES.MIN} and ${IR_FREQUENCIES.MAX}`);
+        return endpoint.clusters[ZosungIRTransmitCluster.NAME] ||
+               endpoint.clusters['60672'] ||
+               endpoint.clusters[ZOSUNG_TRANSMIT_CLUSTER_ID] ||
+               endpoint.clusters['zosungIRTransmit'];
     }
 
-    const zclNode = this._zclNode;
-    if (!zclNode?.endpoints?.[1]) return;
+    async _startLearningMode() {
+        this.log('Starting IR learning mode...');
 
-    const irControlCluster = zclNode.endpoints[1].clusters.zosungIRControl;
-    if (irControlCluster) {
-      try {
-        await irControlCluster.IRProtocolSet({
-          protocol: IR_PROTOCOLS.UNKNOWN,
-          frequency: frequency
-        });
-        this.log(`Carrier frequency set to: ${frequency}Hz`);
-      } catch (err) {
-        this.error('Failed to set carrier frequency:', err);
-      }
-    }
-  }
+        // Use Control cluster to start learning mode
+        const controlCluster = this._getControlCluster();
 
-  // Analyze IR protocol from code
-  _analyzeIRProtocol(code) {
-    try {
-      // Basic protocol analysis
-      const buffer = Buffer.from(code, 'base64');
-      const analysis = {
-        length: buffer.length,
-        frequency: this._detectFrequency(buffer),
-        protocol: this._detectProtocol(buffer),
-        confidence: 0
-      };
-
-      this._protocolAnalysis[code] = analysis;
-      this.log('IR protocol analysis:', analysis);
-
-      return analysis;
-    } catch (err) {
-      this.log('Protocol analysis failed:', err.message);
-      return null;
-    }
-  }
-
-  // Detect IR frequency from buffer
-  _detectFrequency(buffer) {
-    // Simple frequency detection heuristic
-    if (buffer.length < 10) return IR_FREQUENCIES.DEFAULT;
-
-    const patterns = [];
-    for (let i = 0; i < Math.min(buffer.length, 50); i += 2) {
-      const pulse = buffer.readUInt16BE(i);
-      patterns.push(pulse);
-    }
-
-    // Find most common frequency indicators
-    const avgPulse = patterns.reduce((a, b) => a + b, 0) / patterns.length;
-
-    if (avgPulse > 400 && avgPulse < 600) return 38000;
-    if (avgPulse > 350 && avgPulse < 450) return 40000;
-    if (avgPulse > 300 && avgPulse < 400) return 36000;
-
-    return IR_FREQUENCIES.DEFAULT;
-  }
-
-  // Detect IR protocol from buffer
-  _detectProtocol(buffer) {
-    if (buffer.length < 20) return 'UNKNOWN';
-
-    // Simple protocol detection patterns
-    const header = buffer.slice(0, 8);
-
-    // NEC protocol detection (common patterns)
-    if (this._matchesPattern(header, [0x00, 0x00, 0x73, 0x00])) {
-      return 'PRONTOHEX';
-    }
-
-    // Look for repeating patterns (common in NEC, RC5)
-    const patterns = this._findRepeatingPatterns(buffer);
-    if (patterns.length > 0) {
-      if (patterns[0].length === 32) return 'NEC';
-      if (patterns[0].length === 14) return 'RC5';
-      if (patterns[0].length === 20) return 'RC6';
-    }
-
-    return 'UNKNOWN';
-  }
-
-  // Helper: match buffer pattern
-  _matchesPattern(buffer, pattern) {
-    if (buffer.length < pattern.length) return false;
-
-    for (let i = 0; i < pattern.length; i++) {
-      if (buffer[i] !== pattern[i]) return false;
-    }
-    return true;
-  }
-
-  // Helper: find repeating patterns
-  _findRepeatingPatterns(buffer) {
-    const patterns = [];
-    const maxPatternLength = Math.min(buffer.length / 2, 64);
-
-    for (let len = 8; len <= maxPatternLength; len += 2) {
-      const pattern = buffer.slice(0, len);
-      const nextPattern = buffer.slice(len, len * 2);
-
-      if (pattern.equals(nextPattern)) {
-        patterns.push(pattern);
-      }
-    }
-
-    return patterns;
-  }
-
-  // Handle transmit frame for enhanced protocol
-  _handleTransmitFrame(frame) {
-    switch (frame.command) {
-      case CMD_START_TRANSMIT:
-        this.log('Transmit started:', frame.data);
-        break;
-      case CMD_CODE_DATA_REQUEST:
-        this.log('Code data requested:', frame.data);
-        break;
-      case CMD_DONE_SENDING:
-        this.log('Transmit completed');
-        break;
-    }
-  }
-
-  // v5.5.361: Handle code data request for chunked transmission
-  async _handleCodeDataRequest(data) {
-    if (!this._pendingIRMessage) return;
-
-    const { sequenceNumber, position, maxLength } = data;
-
-    // Verify sequence
-    if (sequenceNumber !== this._pendingIRSeq) {
-      this.error(`Unexpected sequence: expected ${this._pendingIRSeq}, got ${sequenceNumber}`);
-      return;
-    }
-
-    // Extract chunk from message
-    const chunk = this._pendingIRMessage.substring(position, position + (maxLength || 0x32));
-    const chunkBuffer = Buffer.from(chunk);
-
-    // Calculate CRC
-    const crc = Array.from(chunkBuffer.values()).reduce((a, b) => a + b, 0) % 0x100;
-
-    this.log(`Sending IR chunk: pos=${position}, len=${chunk.length}, crc=${crc}`);
-
-    if (this._irTransmitCluster) {
-      try {
-        await this._irTransmitCluster.codeDataResponse({
-          sequenceNumber,
-          position,
-          data: chunkBuffer
-        });
-      } catch (err) {
-        this.error('Failed to send code data response:', err);
-        this._irTransmitReject?.(err);
-      }
-    }
-  }
-
-  // v5.5.361: Handle transmission complete
-  _handleTransmitComplete(data) {
-    const { sequenceNumber } = data;
-    if (sequenceNumber === this._pendingIRSeq) {
-      this.log('IR transmission completed successfully');
-      this._irTransmitResolve?.();
-    }
-  }
-
-  /**
-   * v5.5.356: Enhanced IR code management from SDK patterns
-   */
-
-  // Store learned code with enhanced metadata
-  async storeEnhancedLearnedCode(name, code, metadata = {}) {
-    const analysis = this._analyzeIRProtocol(code);
-
-    this._learnedCodes[name] = code;
-    this._codeMetadata[name] = {
-      ...metadata,
-      learnedAt: new Date().toISOString(),
-      protocol: analysis?.protocol || 'UNKNOWN',
-      frequency: analysis?.frequency || IR_FREQUENCIES.DEFAULT,
-      length: code.length,
-      category: metadata.category || 'uncategorized'
-    };
-
-    this._codeNames = Object.keys(this._learnedCodes);
-
-    try {
-      await this.setStoreValue('learned_codes', this._learnedCodes);
-      await this.setStoreValue('code_metadata', this._codeMetadata);
-      this.log(`Enhanced stored IR code "${name}":`, this._codeMetadata[name]);
-    } catch (err) {
-      this.error('Failed to store enhanced learned code:', err);
-    }
-  }
-
-  // Get code by category
-  getCodesByCategory(category) {
-    const codes = {};
-    for (const [name, metadata] of Object.entries(this._codeMetadata)) {
-      if (metadata.category === category) {
-        codes[name] = this._learnedCodes[name];
-      }
-    }
-    return codes;
-  }
-
-  // Get available categories
-  getAvailableCategories() {
-    const categories = new Set();
-    for (const metadata of Object.values(this._codeMetadata)) {
-      categories.add(metadata.category || 'uncategorized');
-    }
-    return Array.from(categories);
-  }
-
-  // Enhanced send with protocol detection
-  async sendEnhancedIRCode(code, options = {}) {
-    const { protocol, frequency, repeat = 1 } = options;
-
-    this.log(`Sending enhanced IR code with options:`, { protocol, frequency, repeat });
-
-    // Analyze code if not already done
-    if (!this._protocolAnalysis[code]) {
-      this._analyzeIRProtocol(code);
-    }
-
-    const analysis = this._protocolAnalysis[code];
-    if (analysis && protocol && analysis.protocol !== protocol) {
-      this.log(`Warning: Detected protocol ${analysis.protocol} differs from requested ${protocol}`);
-    }
-
-    // Set protocol/frequency if specified
-    if (protocol || frequency) {
-      await this._setIRProtocol(protocol || analysis?.protocol || 'UNKNOWN');
-      if (frequency) {
-        await this._setCarrierFrequency(frequency);
-      }
-    }
-
-    // Send code with repeats
-    for (let i = 0; i < repeat; i++) {
-      await this.sendIRCode(code);
-      if (i < repeat - 1) {
-        await new Promise(resolve => setTimeout(resolve, 100)); // 100ms between repeats
-      }
-    }
-  }
-
-  /**
-   * v5.5.606: SmartIR/Z2M format support
-   */
-  async importSmartIRCodes(jsonData, category = 'imported') {
-    const data = typeof jsonData === 'string' ? JSON.parse(jsonData) : jsonData;
-    let count = 0;
-    if (data.commands) {
-      for (const [name, code] of Object.entries(data.commands)) {
-        const irCode = typeof code === 'string' && code.includes('ir_blaster_code_to_send') 
-          ? JSON.parse(code).ir_code_to_send : code;
-        if (irCode) {
-          await this.storeEnhancedLearnedCode(`${category}_${name}`, irCode, { category });
-          count++;
+        if (!controlCluster) {
+            throw new Error('Zosung IR Control cluster not available. Please re-pair the device.');
         }
-      }
-    }
-    this.log(`Imported ${count} SmartIR codes`);
-    return { success: true, count };
-  }
 
-  exportSmartIRFormat() {
-    const result = { commands: {} };
-    for (const [name, code] of Object.entries(this._learnedCodes)) {
-      result.commands[name] = JSON.stringify({ ir_code_to_send: code });
-    }
-    return result;
-  }
+        try {
+            // Send {study: 0} to start learning mode via Control cluster
+            const learnCommand = JSON.stringify({ study: 0 });
+            const commandBuffer = Buffer.from(learnCommand, 'utf8');
 
-  async sendACCommand(mode, temp, fan = 'auto') {
-    const patterns = [`ac_${mode}_${fan}_${temp}`, `${mode}_${fan}_${temp}`];
-    for (const p of patterns) {
-      if (this._learnedCodes[p]) {
-        await this.sendIRCode(this._learnedCodes[p]);
-        return true;
-      }
-    }
-    return false;
-  }
+            this.log('Sending learn command via Control cluster:', learnCommand);
 
-  onDeleted() {
-    this.log('IR Blaster device deleted');
-
-    // Cleanup timeouts
-    if (this._learnTimeout) {
-      this.homey.clearTimeout(this._learnTimeout);
+            if (typeof controlCluster.zosungControlIRCommand00 === 'function') {
+                await controlCluster.zosungControlIRCommand00({
+                    data: commandBuffer,
+                });
+                this.log('Learn mode command sent successfully via Control cluster');
+            } else {
+                this.error('zosungControlIRCommand00 method not available');
+                this.log('Control cluster keys:', Object.keys(controlCluster));
+                throw new Error('Control cluster command method not available');
+            }
+        } catch (err) {
+            this.error('Failed to start learning mode:', err.message);
+            throw err;
+        }
     }
 
-    // Cleanup any pending transmissions
-    this._currentTransmitCode = null;
-    this._receiveBuffers = {};
-  }
+    _getControlCluster() {
+        if (this.zosungControlCluster) return this.zosungControlCluster;
+
+        // Try to get it again (0xE004 = 57348)
+        const endpoint = this._zclNode.endpoints[1];
+        if (!endpoint) return null;
+
+        return endpoint.clusters[ZosungIRControlCluster.NAME] ||
+               endpoint.clusters['57348'] ||
+               endpoint.clusters[ZOSUNG_CONTROL_CLUSTER_ID] ||
+               endpoint.clusters['zosungIRControl'];
+    }
+
+    async _onCode00(payload) {
+        // Device initiated transfer (learning mode start)
+        this.log(`[Code00] Learning started: Seq=${payload.seq}, Length=${payload.length}, Cmd=${payload.cmd}`);
+
+        // Only process if this is a learning response (cmd=4) and we don't already have this seq
+        if (this.irStore.has(payload.seq)) {
+            this.log(`[Code00] Already processing seq ${payload.seq}, skipping duplicate`);
+            return;
+        }
+
+        const skipSave = payload.cmd === 4 && payload.length < MIN_LEARN_LENGTH;
+        if (skipSave) {
+            this.log(`[Code00] Learn length ${payload.length} is below minimum ${MIN_LEARN_LENGTH}, will discard result`);
+        } else if (payload.cmd === 4 && payload.length > LONG_LEARN_LENGTH) {
+            this.log(`[Code00] Learn length ${payload.length} is very long; try a short press to avoid repeats`);
+        }
+
+        this.irStore.set(payload.seq, {
+            buf: Buffer.alloc(payload.length),
+            position: 0,
+            length: payload.length,
+            skipSave,
+        });
+
+        const cluster = this._getCluster();
+        if (!cluster) {
+            this.error('Cluster not available for response');
+            return;
+        }
+
+        this.log('[Code00] Sending Code01 acknowledgment...');
+
+        try {
+            // Acknowledge with Code01
+            await cluster.zosungSendIRCode01({
+                zero: 0,
+                seq: payload.seq,
+                length: payload.length,
+                unk1: payload.unk1 || 0,
+                unk2: payload.unk2 || 0,
+                unk3: payload.unk3 || 0,
+                cmd: payload.cmd || 0,
+                unk4: payload.unk4 || 0,
+            });
+            this.log('[Code00] Code01 sent successfully');
+
+            // Request first part with Code02
+            this.log('[Code00] Sending Code02 to request first chunk...');
+            await cluster.zosungSendIRCode02({
+                seq: payload.seq,
+                position: 0,
+                maxlen: 0x38, // 56 bytes
+            });
+            this.log('[Code00] Code02 sent successfully, waiting for Code03...');
+        } catch (err) {
+            this.error('Error in _onCode00:', err.message, err.stack);
+        }
+    }
+
+    async _onCode02(payload) {
+        // Device requests a part of the IR code (when sending)
+        this.log('───────────────────────────────────────────────────────────');
+        this.log(`[Code02] *** DEVICE REQUESTS DATA CHUNK ***`);
+        this.log(`[Code02] Payload:`, JSON.stringify(payload));
+        this.log(`[Code02] Seq=${payload.seq}, Pos=${payload.position}, MaxLen=${payload.maxlen}`);
+
+        const entry = this.irStore.get(payload.seq);
+        this.log(`[Code02] irStore has seq ${payload.seq}:`, !!entry);
+        this.log(`[Code02] All irStore keys:`, Array.from(this.irStore.keys()));
+
+        if (!entry) {
+            this.error(`[Code02] ERROR: No entry found for seq ${payload.seq}`);
+            return;
+        }
+
+        if (!entry.data) {
+            this.error(`[Code02] ERROR: Entry exists but no data for seq ${payload.seq}`);
+            this.log(`[Code02] Entry contents:`, JSON.stringify(entry));
+            return;
+        }
+
+        this.log(`[Code02] Entry data length: ${entry.data.length}`);
+        this.log(`[Code02] Entry data type: ${typeof entry.data}`);
+
+        try {
+            // Use fixed chunk size of 0x32 (50) as per zigbee2mqtt implementation
+            const CHUNK_SIZE = 0x32; // 50 bytes
+            const part = entry.data.substring(payload.position, payload.position + CHUNK_SIZE);
+
+            this.log(`[Code02] Using chunk size: ${CHUNK_SIZE} (zigbee2mqtt standard)`);
+
+            // Convert string to buffer for transmission
+            const partBuffer = Buffer.from(part);
+
+            // Calculate CRC on the STRING - matches zigbee2mqtt calcStringCrc
+            const msgCrc = this.calcStringCrc(part);
+
+            this.log(`[Code02] Chunk: pos=${payload.position} size=${part.length} crc=${msgCrc}`);
+            if (this._isDebug()) {
+                this.log(`[Code02]   - Buffer size: ${partBuffer.length} bytes`);
+                this.log(`[Code02]   - Part content: "${part.substring(0, 60)}${part.length > 60 ? '...' : ''}"`);
+                this.log(`[Code02]   - Remaining: ${entry.data.length - payload.position - part.length} chars`);
+            }
+
+            const cluster = this._getCluster();
+            if (!cluster || typeof cluster.zosungSendIRCode03 !== 'function') {
+                this.error('[Code02] Cluster method not available for Code03');
+                return;
+            }
+
+            this.log('[Code02] Sending Code03 via cluster.zosungSendIRCode03...');
+            await cluster.zosungSendIRCode03({
+                zero: 0,
+                seq: payload.seq,
+                position: payload.position,
+                msgpart: partBuffer,
+                msgpartcrc: msgCrc,
+            });
+            this.log('[Code02] Code03 sent via cluster.zosungSendIRCode03');
+
+            this.log('───────────────────────────────────────────────────────────');
+        } catch (err) {
+            this.error('[Code02] ERROR sending Code03:', err.message);
+            this.error('[Code02] Stack:', err.stack);
+        }
+    }
+
+    async _onCode03(payload) {
+        // Device sends a part of the IR code (learning mode)
+        this.log(`[Code03] Received chunk: Seq=${payload.seq}, Pos=${payload.position}`);
+        if (this._isDebug()) {
+            this.log(`[Code03] msgpart type: ${typeof payload.msgpart}, isBuffer: ${Buffer.isBuffer(payload.msgpart)}`);
+            if (payload.msgpart) {
+                this.log(`[Code03] msgpart length: ${payload.msgpart.length}, hex: ${payload.msgpart.toString('hex').substring(0, 100)}...`);
+            }
+        }
+
+        const entry = this.irStore.get(payload.seq);
+        if (!entry) {
+            this.log(`No learning entry found for seq ${payload.seq}`);
+            return;
+        }
+
+        // Some devices include a length prefix in msgpart; strip it for CRC/copy
+        let msgData = payload.msgpart;
+        let hadLengthPrefix = false;
+        if (Buffer.isBuffer(msgData) && msgData.length > 1 && msgData[0] === msgData.length - 1 && msgData[0] <= 0x38) {
+            msgData = msgData.slice(1);
+            hadLengthPrefix = true;
+        }
+
+        // Calculate CRC for debugging - but don't fail on mismatch for now
+        const calculatedCrc = this.calcCrc(msgData);
+        this.log(`[Code03] CRC: calculated=${calculatedCrc}, received=${payload.msgpartcrc}, lengthPrefix=${hadLengthPrefix}`);
+
+        // Note: Some implementations have different CRC algorithms or the msgpart might include extra bytes
+        // For now, we'll continue even if CRC doesn't match, as the data might still be valid
+
+        const cluster = this._getCluster();
+        if (!cluster) {
+            this.error('Cluster not available');
+            return;
+        }
+
+        try {
+            // Copy received data to buffer (use stripped msgData if length prefix present)
+            if (entry.position + msgData.length <= entry.buf.length) {
+                msgData.copy(entry.buf, entry.position);
+                entry.position += msgData.length;
+            } else {
+                // Truncate if we'd overflow
+                const copyLen = entry.buf.length - entry.position;
+                msgData.copy(entry.buf, entry.position, 0, copyLen);
+                entry.position += copyLen;
+            }
+
+            this.log(`[Code03] Progress: ${entry.position}/${entry.length} bytes`);
+
+            if (entry.position < entry.length) {
+                // Request next part
+                this.log(`[Code03] Requesting next chunk at position ${entry.position}...`);
+                await cluster.zosungSendIRCode02({
+                    seq: payload.seq,
+                    position: entry.position,
+                    maxlen: 0x38,
+                });
+            } else {
+                // All parts received, send completion
+                this.log(`[Code03] All data received, sending Code04 completion...`);
+                await cluster.zosungSendIRCode04({
+                    zero0: 0,
+                    seq: payload.seq,
+                    zero1: 0,
+                });
+            }
+        } catch (err) {
+            this.error('Error in _onCode03:', err.message);
+        }
+    }
+
+    async _onCode04(payload) {
+        // Device confirms all parts received (sending complete)
+        this.log(`[Code04] *** DEVICE CONFIRMS ALL DATA RECEIVED ***`);
+        this.log(`[Code04] Payload:`, JSON.stringify(payload));
+        this.log(`[Code04] Seq=${payload.seq}`);
+
+        const cluster = this._getCluster();
+        if (!cluster) {
+            this.error('[Code04] ERROR: Cluster not available');
+            return;
+        }
+
+        try {
+            if (payload.zero0 !== 0) {
+                this.error(`[Code04] Device reported error: zero0=${payload.zero0}`);
+                return;
+            }
+
+            this.log('[Code04] Sending Code05 to finalize...');
+            if (typeof cluster.zosungSendIRCode05 === 'function') {
+                await cluster.zosungSendIRCode05({
+                    seq: payload.seq,
+                    zero: 0,
+                });
+                this.log('[Code04] Code05 sent via zosungSendIRCode05');
+            } else {
+                await cluster.command(0x05, {
+                    seq: payload.seq,
+                    zero: 0,
+                });
+                this.log('[Code04] Code05 sent via command(0x05)');
+            }
+
+            this.irStore.delete(payload.seq);
+            this.log('[Code04] *** IR TRANSMISSION COMPLETE! ***');
+        } catch (err) {
+            this.error('[Code04] Error sending Code05:', err.message);
+            this.error('[Code04] Stack:', err.stack);
+        }
+    }
+
+    async _onCode05(payload) {
+        // Learning complete
+        this.log(`[Code05] Learning complete for seq ${payload.seq}`);
+
+        if (this._lastLearnSeqHandled === payload.seq) {
+            this.log('[Code05] Duplicate learn complete ignored');
+            return;
+        }
+        this._lastLearnSeqHandled = payload.seq;
+
+        const entry = this.irStore.get(payload.seq);
+        if (!entry) {
+            this.log(`[Code05] No entry found for seq ${payload.seq}`);
+            return;
+        }
+
+        if (entry.skipSave) {
+            this.log('[Code05] Learned code discarded due to short length');
+            this.irStore.delete(payload.seq);
+            return;
+        }
+
+        // Convert raw buffer to base64
+        const learnedCode = entry.buf.toString('base64');
+        this.log('[Code05] IR code learned successfully!');
+        this.log('[Code05] Code length:', learnedCode.length, 'chars');
+        this.log('[Code05] Code preview:', learnedCode.substring(0, 100) + '...');
+
+        // Store the learned code in memory
+        this._lastLearnedCode = learnedCode;
+
+        // Save to device settings so user can copy it
+        try {
+            await this.setSettings({ last_learned_code: learnedCode });
+            this.log('[Code05] Learned code saved to settings');
+        } catch (err) {
+            this.error('[Code05] Failed to save code to settings:', err.message);
+        }
+
+        // Trigger the flow card
+        this.log('[Code05] Triggering flow card, irLearnedTrigger exists:', !!this.irLearnedTrigger);
+        if (this.irLearnedTrigger) {
+            try {
+                await this.irLearnedTrigger.trigger(this, { code: learnedCode });
+                this.log('[Code05] Flow trigger fired successfully');
+            } catch (err) {
+                this.error('[Code05] Flow trigger error:', err.message);
+            }
+        } else {
+            this.log('[Code05] No trigger card registered, trying homey.flow directly...');
+            try {
+                const triggerCard = this.homey.flow.getDeviceTriggerCard('ir_code_learned');
+                if (triggerCard) {
+                    await triggerCard.trigger(this, { code: learnedCode });
+                    this.log('[Code05] Flow trigger fired via homey.flow');
+                }
+            } catch (err) {
+                this.error('[Code05] Direct flow trigger error:', err.message);
+            }
+        }
+
+        // Stop learning mode
+        try {
+            const controlCluster = this._getControlCluster();
+            if (controlCluster && typeof controlCluster.zosungControlIRCommand00 === 'function') {
+                await controlCluster.zosungControlIRCommand00({
+                    data: Buffer.from(JSON.stringify({ study: 1 })),
+                });
+                this.log('[Code05] Learning stopped (study:1) via Control cluster');
+            }
+        } catch (err) {
+            this.error('[Code05] Failed to stop learning mode:', err.message);
+        }
+
+        this.irStore.delete(payload.seq);
+    }
+
+    // BoundCluster handlers - these receive commands FROM the device
+    async _onCode03Bound(payload) {
+        // Device sends a part of the IR code (learning mode) via bound cluster
+        this.log(`[BoundCode03] Received IR data chunk: Seq=${payload.seq}, Pos=${payload.position}`);
+
+        const entry = this.irStore.get(payload.seq);
+        if (!entry) {
+            this.log(`[BoundCode03] No learning entry found for seq ${payload.seq}`);
+            return;
+        }
+
+        // Log CRC for debugging (strip length prefix if present)
+        let msgData = payload.msgpart;
+        let hadLengthPrefix = false;
+        if (Buffer.isBuffer(msgData) && msgData.length > 1 && msgData[0] === msgData.length - 1 && msgData[0] <= 0x38) {
+            msgData = msgData.slice(1);
+            hadLengthPrefix = true;
+        }
+        const calculatedCrc = this.calcCrc(msgData);
+        this.log(`[BoundCode03] CRC: calculated=${calculatedCrc}, received=${payload.msgpartcrc}, lengthPrefix=${hadLengthPrefix}`);
+
+        const cluster = this._getCluster();
+        if (!cluster) {
+            this.error('[BoundCode03] Transmit cluster not available for response');
+            return;
+        }
+
+        try {
+            // Copy received data to buffer (use stripped msgData if length prefix present)
+            if (entry.position + msgData.length <= entry.buf.length) {
+                msgData.copy(entry.buf, entry.position);
+                entry.position += msgData.length;
+            } else {
+                const copyLen = entry.buf.length - entry.position;
+                msgData.copy(entry.buf, entry.position, 0, copyLen);
+                entry.position += copyLen;
+            }
+
+            this.log(`[BoundCode03] Progress: ${entry.position}/${entry.length} bytes (lengthPrefix=${hadLengthPrefix})`);
+
+            if (entry.position < entry.length) {
+                // Request next part
+                this.log(`[BoundCode03] Requesting next chunk at position ${entry.position}...`);
+                await cluster.zosungSendIRCode02({
+                    seq: payload.seq,
+                    position: entry.position,
+                    maxlen: 0x38,
+                });
+            } else {
+                // All parts received, send completion
+                this.log(`[BoundCode03] All data received, sending Code04 completion...`);
+                await cluster.zosungSendIRCode04({
+                    zero0: 0,
+                    seq: payload.seq,
+                    zero1: 0,
+                });
+            }
+        } catch (err) {
+            this.error('Error in _onCode03Bound:', err.message);
+        }
+    }
+
+    async _onCode05Bound(payload) {
+        // Learning complete - received via bound cluster
+        this.log(`[BoundCode05] Learning complete for seq ${payload.seq}`);
+
+        if (this._lastLearnSeqHandled === payload.seq) {
+            this.log('[BoundCode05] Duplicate learn complete ignored');
+            return;
+        }
+        this._lastLearnSeqHandled = payload.seq;
+
+        const entry = this.irStore.get(payload.seq);
+        if (!entry) {
+            this.log(`No entry found for seq ${payload.seq}`);
+            return;
+        }
+
+        if (entry.skipSave) {
+            this.log('Learned code discarded due to short length');
+            this.irStore.delete(payload.seq);
+            return;
+        }
+
+        const learnedCode = entry.buf.toString('base64');
+        this.log('IR code learned successfully!');
+        this.log('Learned code (first 100 chars):', learnedCode.substring(0, 100));
+        this.log('Code length:', learnedCode.length, 'chars');
+
+        // Store the learned code - you might want to save to settings
+        this._lastLearnedCode = learnedCode;
+
+        if (this.irLearnedTrigger) {
+            this.irLearnedTrigger.trigger(this, { code: learnedCode }).catch(this.error);
+        }
+
+        // Stop learning mode
+        try {
+            const controlCluster = this._getControlCluster();
+            if (controlCluster && typeof controlCluster.zosungControlIRCommand00 === 'function') {
+                await controlCluster.zosungControlIRCommand00({
+                    data: Buffer.from(JSON.stringify({ study: 1 })),
+                });
+                this.log('[BoundCode05] Learning stopped (study:1) via Control cluster');
+            }
+        } catch (err) {
+            this.error('[BoundCode05] Failed to stop learning mode:', err.message);
+        }
+
+        this.irStore.delete(payload.seq);
+    }
+
+    _registerFlowCards() {
+        try {
+            // Get the trigger card for IR learned
+            this.irLearnedTrigger = this.homey.flow.getDeviceTriggerCard('ir_code_learned');
+            this.log('IR learned trigger card obtained:', !!this.irLearnedTrigger);
+
+            this.log('Flow cards registered');
+        } catch (e) {
+            this.error('Flow registration failed:', e.message);
+        }
+    }
+
+    async initiateIRSend(code) {
+        this.log('[IRSend] *** STARTING IR TRANSMISSION ***');
+        this.log('[IRSend] Code length:', code ? code.length : 'NULL');
+        if (this._isDebug()) {
+            this.log('[IRSend] Code preview:', code ? code.substring(0, 80) + '...' : 'NULL');
+        }
+
+        const cluster = this._getCluster();
+        const controlCluster = this._getControlCluster();
+
+        this.log('[IRSend] Transmit cluster available:', !!cluster);
+        this.log('[IRSend] Control cluster available:', !!controlCluster);
+
+        if (!cluster) {
+            this.error('[IRSend] ERROR: Zosung IR cluster not available!');
+            throw new Error('Zosung IR cluster not available. Please re-pair the device.');
+        }
+
+        // First, send study:1 to prepare device for IR transmission
+        if (controlCluster) {
+            try {
+                const studyCmd = JSON.stringify({ study: 1 });
+                this.log('[IRSend] Sending study:1 to prepare device...');
+
+                if (typeof controlCluster.zosungControlIRCommand00 === 'function') {
+                    await controlCluster.zosungControlIRCommand00({
+                        data: Buffer.from(studyCmd, 'utf8'),
+                    });
+                    this.log('[IRSend] study:1 sent successfully');
+                } else {
+                    this.log('[IRSend] zosungControlIRCommand00 not available, trying command()...');
+                    await controlCluster.command(0x00, {
+                        data: Buffer.from(studyCmd, 'utf8'),
+                    });
+                    this.log('[IRSend] study:1 sent via command()');
+                }
+            } catch (err) {
+                this.error('[IRSend] WARNING: Could not send study command:', err.message);
+            }
+        } else {
+            this.log('[IRSend] No control cluster - skipping study:1');
+        }
+
+        const seq = (this.currentSeq++) % 0x10000;
+        const irMsg = JSON.stringify({
+            key_num: 1,
+            delay: 300,
+            key1: { num: 1, freq: 38000, type: 1, key_code: code },
+        });
+
+        this.log(`[IRSend] Sequence number: ${seq}`);
+        this.log(`[IRSend] IR message length: ${irMsg.length}`);
+        if (this._isDebug()) {
+            this.log(`[IRSend] IR message: ${irMsg.substring(0, 150)}...`);
+        }
+
+        // Store the message for chunked transmission
+        this.irStore.set(seq, { data: irMsg, length: irMsg.length });
+        this.log(`[IRSend] Stored in irStore. Current entries:`, Array.from(this.irStore.keys()));
+
+        try {
+            const code00Payload = {
+                seq,
+                length: irMsg.length,
+                unk1: 0,
+                unk2: 0xe004,
+                unk3: 0x01,
+                cmd: 0x02, // 0x02 = send IR
+                unk4: 0,
+            };
+            this.log('[IRSend] Code00 payload:', JSON.stringify(code00Payload));
+
+            if (typeof cluster.zosungSendIRCode00 === 'function') {
+                this.log('[IRSend] Calling zosungSendIRCode00...');
+                await cluster.zosungSendIRCode00(code00Payload);
+                this.log('[IRSend] Code00 sent successfully via zosungSendIRCode00');
+            } else {
+                this.log('[IRSend] zosungSendIRCode00 not available, trying command(0x00)...');
+                await cluster.command(0x00, code00Payload);
+                this.log('[IRSend] Code00 sent successfully via command(0x00)');
+            }
+
+            this.log('[IRSend] *** Now waiting for device to send Code02 requests ***');
+        } catch (err) {
+            this.error('[IRSend] FAILED to initiate IR send:', err.message);
+            this.error('[IRSend] Stack:', err.stack);
+            this.irStore.delete(seq);
+            throw err;
+        }
+    }
+
+    calcCrc(buffer) {
+        if (!Buffer.isBuffer(buffer)) {
+            buffer = Buffer.from(buffer);
+        }
+        return Array.from(buffer).reduce((a, b) => a + b, 0) % 0x100;
+    }
+
+    // CRC calculation for STRING data (used when sending IR codes)
+    // This matches zigbee2mqtt's calcStringCrc implementation exactly
+    calcStringCrc(str) {
+        return str
+            .split('')
+            .map(x => x.charCodeAt(0))
+            .reduce((a, b) => a + b, 0) % 0x100;
+    }
+
+    onDeleted() {
+        this.log('ZS06 IR Remote device removed');
+    }
 }
 
-module.exports = IrBlasterDevice;
-
+module.exports = ZS06IRRemote;

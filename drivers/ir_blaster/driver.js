@@ -1,262 +1,131 @@
 'use strict';
 
-const { ZigBeeDriver } = require('homey-zigbeedriver');
+const { Driver } = require('homey');
 
-/**
- * v5.5.565: Enhanced IR Blaster Driver - FIXED flow cards to return gracefully
- * v5.5.534: FIXED to use ZigBeeDriver + await super.onInit()
- * v5.5.362: Original - used Driver instead of ZigBeeDriver (caused FrankP issue #950)
- * CRITICAL FIX: All getActionCard/getTriggerCard/getConditionCard calls wrapped in try-catch
- * to prevent driver crash when flow cards are missing (diagnostic reports #7cb5ca58 #5dc85d82)
- */
-class IrBlasterDriver extends ZigBeeDriver {
+// Import and ensure clusters are registered before any device is initialized
+const ZosungIRTransmitCluster = require('../../lib/clusters/ZosungIRTransmitCluster');
+const ZosungIRControlCluster = require('../../lib/clusters/ZosungIRControlCluster');
 
-  async onInit() {
-    await super.onInit(); // v5.5.534: SDK3 CRITICAL - must call super first!
-    this.log('Enhanced IR Blaster driver v5.5.565 initializing...');
+class ZS06IRRemoteDriver extends Driver {
 
-    // v5.5.362: Register flow cards with robust error handling
-    try {
-      await this._registerEnhancedActions();
-    } catch (err) {
-      this.error('Failed to register actions (non-fatal):', err.message);
+    async onInit() {
+        this.log('ZS06 IR Remote Driver initialized');
+        this.log('Zosung IR Transmit cluster registered with ID:', ZosungIRTransmitCluster.ID);
+        this.log('Zosung IR Control cluster registered with ID:', ZosungIRControlCluster.ID);
+
+        // Register flow action cards
+        this._registerFlowCards();
     }
 
-    try {
-      await this._registerEnhancedTriggers();
-    } catch (err) {
-      this.error('Failed to register triggers (non-fatal):', err.message);
-    }
+    _registerFlowCards() {
+        // Send IR from slot action
+        const sendSlotAction = this.homey.flow.getActionCard('send_ir_slot');
+        sendSlotAction.registerRunListener(async (args, state) => {
+            this.log('[Flow] send_ir_slot triggered');
+            this.log('[Flow] Device:', args.device ? args.device.getName() : 'unknown');
+            this.log('[Flow] Slot:', args.slot);
 
-    try {
-      await this._registerEnhancedConditions();
-    } catch (err) {
-      this.error('Failed to register conditions (non-fatal):', err.message);
-    }
+            const device = args.device;
+            const slotIndex = args.slot;
+            const settings = device.getSettings();
 
-    this.log('IR Blaster driver initialized (some flow cards may be unavailable)');
-  }
+            this.log('[Flow] Looking for key: ir_code_' + slotIndex);
 
-  /**
-   * v5.5.362: Register enhanced actions with individual try-catch for each card
-   * CRITICAL FIX: Each getActionCard wrapped to prevent driver crash
-   */
-  async _registerEnhancedActions() {
-    // Enhanced learn IR code action
-    try {
-      this.irLearnCodeAction = this.homey.flow.getActionCard('ir_blaster_learn_code');
-      this.irLearnCodeAction.registerRunListener(async (args, state) => {
-        const device = args.device;
-        if (!device || typeof device._enableAdvancedLearnMode !== 'function') {
-          this.log('[FLOW] Action: Device not ready or missing enhanced learn method');
-          return false;
-        }
+            const code = settings[`ir_code_${slotIndex}`];
+            this.log('[Flow] Code found:', !!code);
+            this.log('[Flow] Code length:', code ? code.length : 0);
 
-        const { code_name, duration, protocol, frequency, category } = args;
-        this.log(`Enhanced IR learning: "${code_name}" - ${protocol}@${frequency}Hz for ${duration}s`);
+            if (!code || code.length < 5) {
+                this.error('[Flow] ERROR: Slot', slotIndex, 'is empty or invalid');
+                throw new Error(`Slot ${slotIndex} is empty or invalid.`);
+            }
 
-        await device._enableAdvancedLearnMode(duration || 30, {
-          protocol: protocol || 'auto',
-          frequency: frequency || 38000,
-          codeName: code_name,
-          category: category || 'uncategorized'
+            this.log('[Flow] Calling device.initiateIRSend()...');
+
+            try {
+                const result = await device.initiateIRSend(code);
+                this.log('[Flow] initiateIRSend completed successfully');
+                return result;
+            } catch (err) {
+                this.error('[Flow] initiateIRSend failed:', err.message);
+                throw err;
+            }
         });
+        this.log('Registered send_ir_slot action');
 
-        return true;
-      });
-      this.log('✅ ir_blaster_learn_code registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_learn_code not available:', err.message);
-    }
+        // Send custom IR code action
+        const sendCodeAction = this.homey.flow.getActionCard('send_ir_code');
+        sendCodeAction.registerRunListener(async (args, state) => {
+            this.log('[Flow] send_ir_code triggered');
+            this.log('[Flow] Device:', args.device ? args.device.getName() : 'unknown');
+            this.log('[Flow] Code length:', args.code ? args.code.length : 0);
 
-    // Enhanced send IR code action
-    try {
-      this.irSendCodeAction = this.homey.flow.getActionCard('ir_blaster_send_code');
-      this.irSendCodeAction.registerRunListener(async (args, state) => {
-        const device = args.device;
-        if (!device || typeof device.sendEnhancedIRCode !== 'function') {
-          this.log('[FLOW] Action: Device not ready or missing enhanced send method');
-          return false;
-        }
+            const device = args.device;
+            if (!args.code || args.code.length < 5) {
+                this.error('[Flow] ERROR: Invalid IR code');
+                throw new Error('Invalid IR code');
+            }
 
-        const { ir_code, protocol, frequency, repeat } = args;
-        this.log(`Enhanced IR send: "${ir_code}" with options`);
+            this.log('[Flow] Calling device.initiateIRSend()...');
 
-        await device.sendEnhancedIRCode(ir_code, {
-          protocol: protocol || null,
-          frequency: frequency || null,
-          repeat: repeat || 1
+            try {
+                const result = await device.initiateIRSend(args.code);
+                this.log('[Flow] initiateIRSend completed successfully');
+                return result;
+            } catch (err) {
+                this.error('[Flow] initiateIRSend failed:', err.message);
+                throw err;
+            }
         });
+        this.log('Registered send_ir_code action');
 
-        return true;
-      });
-      this.log('✅ ir_blaster_send_code registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_send_code not available:', err.message);
+        // Compare IR codes condition
+        const compareCondition = this.homey.flow.getConditionCard('compare_ir_codes');
+        compareCondition.registerRunListener(async (args, state) => {
+            const result = this._compareIrCodes(args.code_a, args.code_b);
+            this.log('[Flow] compare_ir_codes:', JSON.stringify(result));
+            return result.equal;
+        });
+        this.log('Registered compare_ir_codes condition');
+
+        this.log('Flow action cards registered');
     }
 
-    // v5.5.362: Send by category action with proper error handling
-    try {
-      this.irSendByCategoryAction = this.homey.flow.getActionCard('ir_blaster_send_by_category');
-      this.irSendByCategoryAction.registerRunListener(async (args, state) => {
-        const device = args.device;
-        if (!device || typeof device.getCodesByCategory !== 'function') {
-          this.log('[FLOW] Action: Device not ready or missing category method');
-          return false;
+    async onPairListDevices() {
+        // ZigBee devices are discovered automatically
+        return [];
+    }
+
+    _compareIrCodes(codeA, codeB) {
+        const a = (codeA || '').toString().replace(/\s+/g, '');
+        const b = (codeB || '').toString().replace(/\s+/g, '');
+
+        if (!a || !b) {
+            return { equal: false, similarity: 0, lenA: 0, lenB: 0, reason: 'empty_code' };
         }
 
-        const { category, code_name } = args;
-        this.log(`Sending IR code "${code_name}" from category "${category}"`);
+        const bufA = Buffer.from(a, 'base64');
+        const bufB = Buffer.from(b, 'base64');
 
-        const codes = device.getCodesByCategory(category);
-        if (!codes || !codes[code_name]) {
-          this.log(`[FLOW] Code "${code_name}" not found in category "${category}"`);
-          return false;
+        const lenA = bufA.length;
+        const lenB = bufB.length;
+
+        if (lenA === 0 || lenB === 0) {
+            return { equal: false, similarity: 0, lenA, lenB, reason: 'invalid_base64' };
         }
 
-        await device.sendIRCode(codes[code_name]);
-        return true;
-      });
-      this.log('✅ ir_blaster_send_by_category registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_send_by_category not available:', err.message);
-    }
-
-    // v5.5.606: AC command action (SmartIR compatible)
-    try {
-      this.irSendACAction = this.homey.flow.getActionCard('ir_blaster_send_ac_command');
-      this.irSendACAction.registerRunListener(async (args, state) => {
-        const device = args.device;
-        if (!device || typeof device.sendACCommand !== 'function') {
-          return false;
-        }
-        const { mode, temperature, fan_speed } = args;
-        return await device.sendACCommand(mode, temperature, fan_speed);
-      });
-      this.log('✅ ir_blaster_send_ac_command registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_send_ac_command not available:', err.message);
-    }
-
-    this.log('Action registration complete');
-  }
-
-  /**
-   * v5.5.362: Register enhanced triggers with individual try-catch
-   */
-  async _registerEnhancedTriggers() {
-    // Learning started trigger
-    try {
-      this.learningStartedTrigger = this.homey.flow.getDeviceTriggerCard('ir_blaster_learning_started');
-      this.log('✅ ir_blaster_learning_started trigger registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_learning_started not available:', err.message);
-    }
-
-    // Learning state changed trigger
-    try {
-      this.learningStateChangedTrigger = this.homey.flow.getDeviceTriggerCard('ir_blaster_learning_state_changed');
-      this.log('✅ ir_blaster_learning_state_changed trigger registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_learning_state_changed not available:', err.message);
-    }
-
-    // Code learned trigger (legacy compatibility)
-    try {
-      this.codeLearnedTrigger = this.homey.flow.getDeviceTriggerCard('ir_blaster_code_learned');
-      this.log('✅ ir_blaster_code_learned trigger registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_code_learned not available:', err.message);
-    }
-
-    // Code analyzed trigger
-    try {
-      this.codeAnalyzedTrigger = this.homey.flow.getDeviceTriggerCard('ir_blaster_code_analyzed');
-      this.log('✅ ir_blaster_code_analyzed trigger registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_code_analyzed not available:', err.message);
-    }
-
-    this.log('Trigger registration complete');
-  }
-
-  /**
-   * v5.5.362: Register enhanced conditions with individual try-catch
-   */
-  async _registerEnhancedConditions() {
-    // IR learning active condition
-    try {
-      this.irLearningActiveCondition = this.homey.flow.getConditionCard('ir_blaster_learning_active');
-      this.irLearningActiveCondition.registerRunListener(async (args, state) => {
-        const device = args.device;
-        if (!device || device._learningState === undefined) {
-          return false;
+        const minLen = Math.min(lenA, lenB);
+        let same = 0;
+        for (let i = 0; i < minLen; i++) {
+            if (bufA[i] === bufB[i]) same++;
         }
 
-        // Check if learning state is LEARNING (1)
-        const isLearning = device._learningState === 1;
-        this.log(`IR learning active check: ${isLearning}`);
-        return isLearning;
-      });
-      this.log('✅ ir_blaster_learning_active condition registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_learning_active not available:', err.message);
+        const similarity = minLen === 0 ? 0 : Math.round((same / minLen) * 1000) / 1000;
+        const equal = lenA === lenB && similarity === 1;
+
+        return { equal, similarity, lenA, lenB };
     }
 
-    // IR code exists condition
-    try {
-      this.irCodeExistsCondition = this.homey.flow.getConditionCard('ir_blaster_code_exists');
-      this.irCodeExistsCondition.registerRunListener(async (args, state) => {
-        const device = args.device;
-        const { code_name } = args;
-
-        if (!device || !device._learnedCodes) {
-          return false;
-        }
-
-        const exists = !!device._learnedCodes[code_name];
-        this.log(`IR code "${code_name}" exists: ${exists}`);
-        return exists;
-      });
-      this.log('✅ ir_blaster_code_exists condition registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_code_exists not available:', err.message);
-    }
-
-    // IR protocol detected condition
-    try {
-      this.irProtocolDetectedCondition = this.homey.flow.getConditionCard('ir_blaster_protocol_detected');
-      this.irProtocolDetectedCondition.registerRunListener(async (args, state) => {
-        const device = args.device;
-        const { code_name, protocol } = args;
-
-        if (!device || !device._learnedCodes || !device._protocolAnalysis) {
-          return false;
-        }
-
-        const code = device._learnedCodes[code_name];
-        if (!code) return false;
-
-        const analysis = device._protocolAnalysis[code];
-        if (!analysis) return false;
-
-        const matches = analysis.protocol === protocol;
-        this.log(`Protocol "${protocol}" detected for "${code_name}": ${matches}`);
-        return matches;
-      });
-      this.log('✅ ir_blaster_protocol_detected condition registered');
-    } catch (err) {
-      this.log('⚠️ ir_blaster_protocol_detected not available:', err.message);
-    }
-
-    this.log('Condition registration complete');
-  }
-
-  async onPairListDevices() {
-    // Devices are discovered by Zigbee
-    return [];
-  }
 }
 
-module.exports = IrBlasterDriver;
-
+module.exports = ZS06IRRemoteDriver;

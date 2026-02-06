@@ -1,27 +1,16 @@
 {
   "name": {
-    "en": "IR Blaster Remote",
-    "nl": "IR Afstandsbediening",
-    "de": "IR-Fernbedienung"
+    "en": "ZS06 Smart IR Remote"
   },
-  "class": "remote",
+  "class": "other",
   "capabilities": [
     "button.learn_ir",
-    "onoff"
+    "measure_battery"
   ],
   "capabilitiesOptions": {
     "button.learn_ir": {
       "title": {
-        "en": "Learn IR Code",
-        "nl": "Leer IR Code",
-        "de": "IR-Code lernen"
-      }
-    },
-    "onoff": {
-      "title": {
-        "en": "Power",
-        "nl": "Aan/Uit",
-        "de": "Ein/Aus"
+        "en": "Learn IR Code"
       }
     }
   },
@@ -33,228 +22,232 @@
   ],
   "zigbee": {
     "manufacturerName": [
-      "3reality",
-      "_tz3290_0xk5dgcv",
-      "_TZ3290_0xk5dgcv",
-      "_tz3290_5luhabkc",
-      "_TZ3290_5luhabkc",
-      "_tz3290_7v1k4vufotpowp9z",
-      "_TZ3290_7v1k4vufotpowp9z",
-      "_tz3290_acv1iuslxi3shaaj",
-      "_TZ3290_acv1iuslxi3shaaj",
-      "_tz3290_ai4v11wr0mycyh7k",
-      "_TZ3290_ai4v11wr0mycyh7k",
-      "_tz3290_cfv2uyxe",
-      "_TZ3290_cfv2uyxe",
-      "_tz3290_ghtym4ce",
-      "_TZ3290_ghtym4ce",
-      "_tz3290_gnl5a6a5xvql7c2a",
-      "_TZ3290_gnl5a6a5xvql7c2a",
-      "_tz3290_gnlsafc7",
-      "_TZ3290_gnlsafc7",
-      "_tz3290_hdlpifbk",
-      "_TZ3290_hdlpifbk",
-      "_tz3290_j37rooaxrcdcqo5n",
-      "_TZ3290_j37rooaxrcdcqo5n",
-      "_tz3290_kjfzuycl",
-      "_TZ3290_kjfzuycl",
-      "_tz3290_nlfqedrt",
-      "_TZ3290_nlfqedrt",
-      "_tz3290_nwgycqco",
-      "_TZ3290_nwgycqco",
-      "_tz3290_ot6ewjvmejq5ekhl",
-      "_TZ3290_ot6ewjvmejq5ekhl",
-      "_tz3290_qdss6sco",
-      "_TZ3290_qdss6sco",
-      "_tz3290_tvfrxbg9",
-      "_TZ3290_tvfrxbg9",
-      "_tz3290_u9xac5rv",
-      "_TZ3290_u9xac5rv",
-      "_tz3290_wlqdkvp7",
-      "_TZ3290_wlqdkvp7",
-      "_tz3290_xjpbcxn92aaxvmlz",
-      "_TZ3290_xjpbcxn92aaxvmlz",
-      "_tz3290_yyax9ajf",
       "_TZ3290_yyax9ajf",
-      "_TZE200_ikvncluo",
-      "_TZE200_kyfgcyf1",
-      "_TZE200_owvfni2z",
-      "_TZE204_ikvncluo",
-      "_TZE284_3mzb0sdz",
-      "_TZE284_la9vhsok",
-      "aduro",
-      "adurosmart",
-      "ajax",
-      "aldi",
-      "allegion",
-      "aone",
-      "atsmart",
-      "aubess",
-      "august",
-      "aurora lighting",
-      "avatto",
-      "berker",
-      "bingoelec",
-      "bitron",
-      "bitron home",
-      "bitron video",
-      "blitzwolf",
-      "bosch",
-      "brk",
-      "broan",
-      "bseed",
-      "busch-jaeger",
-      "bw-",
-      "centralite",
-      "climax",
-      "climax technology",
-      "comap",
-      "connectivity standards alliance",
-      "cooper",
-      "coswall",
-      "cree inc.",
-      "danalock",
-      "danfoss",
-      "dawon",
-      "dawon dns",
-      "de",
-      "diyruz",
-      "dome",
-      "dresden elektronik",
-      "eaton",
-      "eaton corporation",
-      "ecolink",
-      "ecosmart",
-      "ecozy",
-      "edp",
-      "elko",
-      "eltako",
-      "enbrighten",
-      "eurotronic",
-      "feit",
-      "feit electric",
-      "finder",
-      "first alert",
-      "gewiss",
-      "gira",
-      "girier",
-      "gledopto",
-      "gocontrol",
-      "hager",
-      "heimgard",
-      "iluminize",
-      "ilux",
-      "immax",
-      "jasco",
-      "jasco products",
-      "jung",
-      "keen",
-      "konke",
-      "konyks",
-      "koreakoss",
-      "koss",
-      "ktnnkg",
-      "leedarson",
-      "leedarson lighting",
-      "leviton manufacturing",
-      "linear",
-      "linkind",
-      "livarno",
-      "livarno lux",
-      "livolo",
-      "lk",
-      "lonsonho",
-      "lutron electronics",
-      "matter",
-      "mdt",
-      "medion",
-      "merten",
-      "miboxer",
-      "moes",
-      "monoprice",
-      "muller licht",
-      "müller licht",
-      "namron",
-      "nas-",
-      "neo",
-      "neo coolcam",
-      "nortek",
-      "nuki",
-      "nutone",
-      "paulmann licht",
-      "paulmann licht gmbh",
-      "perenio",
-      "phoscon",
-      "popp",
-      "rev",
-      "revogni",
-      "ring llc",
-      "rob",
-      "robb",
-      "ryra",
-      "salus",
-      "saswell",
-      "securifi",
-      "sengled",
-      "sengled inc.",
-      "sengoku",
-      "sercomm",
-      "shinasystem",
-      "silvercrest",
-      "sinope",
-      "sinope technologies",
-      "siterwell",
-      "smartech",
-      "smartvill",
-      "spectrum brands",
-      "sr-zg",
-      "stelpro",
-      "sunricher",
-      "swann",
-      "switchbot",
-      "tedee",
-      "terncy",
-      "third reality",
-      "third reality, inc",
-      "thread",
-      "trust",
-      "trust international",
-      "tuya",
-      "u-tec",
-      "ultraloq",
-      "utec",
-      "vimar",
-      "vision",
-      "visonic",
-      "wallpad",
-      "weinzierl",
-      "winners",
-      "woolley",
-      "woox",
-      "yagusmart",
-      "yoolax",
-      "zemismart",
-      "zen",
-      "zen thermostat",
-      "zigbee alliance",
-      "zigbee2mqtt"
+      "_TZ3290_7v1k4vufotpowp9z",
+      "_TZ3290_rlkmy85q4pzoxobl",
+      "_TZ3290_jxvzqatwgsaqzx1u",
+      "_TZ3290_lypnqvlem5eq1ree",
+      "_TZ3290_uc8lwbi2",
+      "_TZ3290_nba3knpsarkawgnt",
+      "_TZ3290_8xzb2ghn",
+      "_TZ3290_s6ezpa3j",
+      "_TZ3290_yac64inudpovoaba",
+      "_TZ3290_u9xac5rv",
+      "_TZ3290_gnlsafc7",
+      "_TZ3290_j37rooaxrcdcqo5n",
+      "_TZ3290_acv1iuslxi3shaaj",
+      "_TZ3290_ai4v11wr0mycyh7k",
+      "_TZ3290_gnl5a6a5xvql7c2a",
+      "_TZ3290_0xk5dgcv",
+      "_TZ3290_5luhabkc",
+      "_TZ3290_cfv2uyxe",
+      "_TZ3290_ghtym4ce",
+      "_TZ3290_hdlpifbk",
+      "_TZ3290_kjfzuycl",
+      "_TZ3290_nlfqedrt",
+      "_TZ3290_nwgycqco",
+      "_TZ3290_ot6ewjvmejq5ekhl",
+      "_TZ3290_qdss6sco",
+      "_TZ3290_tvfrxbg9",
+      "_TZ3290_wlqdkvp7",
+      "_TZ3290_xjpbcxn92aaxvmlz"
     ],
     "productId": [
-      "TS1201",
-      "TS0601"
+      "TS1201"
     ],
     "endpoints": {
       "1": {
         "clusters": [
           0,
-          61184
-        ],
-        "bindings": []
+          1,
+          3,
+          4,
+          5,
+          6,
+          57348,
+          60672
+        ]
+      }
+    },
+    "learnmode": {
+      "instruction": {
+        "en": "Make sure the device is powered on. The device should automatically be discovered when in range of your Homey."
       }
     }
+  },
+  "energy": {
+    "batteries": ["AAA", "AAA"]
   },
   "images": {
     "small": "drivers/ir_blaster/assets/images/small.png",
     "large": "drivers/ir_blaster/assets/images/large.png"
-  }
+  },
+  "settings": [
+    {
+      "type": "group",
+      "label": {
+        "en": "Last Learned IR Code"
+      },
+      "children": [
+        {
+          "id": "last_learned_code",
+          "type": "textarea",
+          "label": { "en": "Last Learned Code (copy to a slot below)" },
+          "value": "",
+          "hint": { "en": "This field is automatically updated when you learn a new IR code. Copy the code and paste it into one of the slots below." }
+        }
+      ]
+    },
+    {
+      "type": "group",
+      "label": {
+        "en": "IR Slots (1-5)"
+      },
+      "children": [
+        {
+          "id": "ir_label_1",
+          "type": "text",
+          "label": { "en": "Slot 1 Name" },
+          "value": "Button 1"
+        },
+        {
+          "id": "ir_code_1",
+          "type": "text",
+          "label": { "en": "Slot 1 Code (Base64)" },
+          "value": ""
+        },
+        {
+          "id": "ir_label_2",
+          "type": "text",
+          "label": { "en": "Slot 2 Name" },
+          "value": "Button 2"
+        },
+        {
+          "id": "ir_code_2",
+          "type": "text",
+          "label": { "en": "Slot 2 Code (Base64)" },
+          "value": ""
+        },
+        {
+          "id": "ir_label_3",
+          "type": "text",
+          "label": { "en": "Slot 3 Name" },
+          "value": "Button 3"
+        },
+        {
+          "id": "ir_code_3",
+          "type": "text",
+          "label": { "en": "Slot 3 Code (Base64)" },
+          "value": ""
+        },
+        {
+          "id": "ir_label_4",
+          "type": "text",
+          "label": { "en": "Slot 4 Name" },
+          "value": "Button 4"
+        },
+        {
+          "id": "ir_code_4",
+          "type": "text",
+          "label": { "en": "Slot 4 Code (Base64)" },
+          "value": ""
+        },
+        {
+          "id": "ir_label_5",
+          "type": "text",
+          "label": { "en": "Slot 5 Name" },
+          "value": "Button 5"
+        },
+        {
+          "id": "ir_code_5",
+          "type": "text",
+          "label": { "en": "Slot 5 Code (Base64)" },
+          "value": ""
+        }
+      ]
+    },
+    {
+      "type": "group",
+      "label": {
+        "en": "IR Slots (6-10)"
+      },
+      "children": [
+        {
+          "id": "ir_label_6",
+          "type": "text",
+          "label": { "en": "Slot 6 Name" },
+          "value": "Button 6"
+        },
+        {
+          "id": "ir_code_6",
+          "type": "text",
+          "label": { "en": "Slot 6 Code (Base64)" },
+          "value": ""
+        },
+        {
+          "id": "ir_label_7",
+          "type": "text",
+          "label": { "en": "Slot 7 Name" },
+          "value": "Button 7"
+        },
+        {
+          "id": "ir_code_7",
+          "type": "text",
+          "label": { "en": "Slot 7 Code (Base64)" },
+          "value": ""
+        },
+        {
+          "id": "ir_label_8",
+          "type": "text",
+          "label": { "en": "Slot 8 Name" },
+          "value": "Button 8"
+        },
+        {
+          "id": "ir_code_8",
+          "type": "text",
+          "label": { "en": "Slot 8 Code (Base64)" },
+          "value": ""
+        },
+        {
+          "id": "ir_label_9",
+          "type": "text",
+          "label": { "en": "Slot 9 Name" },
+          "value": "Button 9"
+        },
+        {
+          "id": "ir_code_9",
+          "type": "text",
+          "label": { "en": "Slot 9 Code (Base64)" },
+          "value": ""
+        },
+        {
+          "id": "ir_label_10",
+          "type": "text",
+          "label": { "en": "Slot 10 Name" },
+          "value": "Button 10"
+        },
+        {
+          "id": "ir_code_10",
+          "type": "text",
+          "label": { "en": "Slot 10 Code (Base64)" },
+          "value": ""
+        }
+      ]
+    },
+    {
+      "type": "group",
+      "label": {
+        "en": "Debug"
+      },
+      "children": [
+        {
+          "id": "debug_logs",
+          "type": "checkbox",
+          "label": { "en": "Enable verbose logs" },
+          "value": false,
+          "hint": { "en": "Turn on to show detailed IR chunk logs and payload previews." }
+        }
+      ]
+    }
+  ]
 }
